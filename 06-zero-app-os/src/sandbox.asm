@@ -242,16 +242,10 @@ sandbox_run:
     pop     rsi
     pop     rdi
 
-    ; Zero user stack (64 KiB) and first 64 KiB of user data for clean deterministic runs
+    ; Zero every page the last app could write for clean deterministic runs
     push    rsi
-    lea     rdi, [rel g_user_stack_buf]
-    xor     eax, eax
-    mov     ecx, (USER_STACK_PAGES * 4096) / 8
-    rep     stosq
-
-    lea     rdi, [rel g_user_data_buf]
-    mov     ecx, (65536) / 8
-    rep     stosq
+    call    sandbox_wipe
+    call    sandbox_clear_simd
     pop     rsi
 
     ; Place exit trampoline return address at top of user stack (VA 0x1030FFF8)
@@ -316,20 +310,47 @@ sandbox_run:
 
 ; ----------------------------------------------------------------------------
 ; void sandbox_reset_160(void)
-; Zeroes 160x120 back-buffer (76,800 B) and 64 KiB Arena (0x10100000) ONCE at
-; app start. Both persist across frames during a session!
+; Zeroes user data, stack and 160x120 back-buffer ONCE at app start.
+; All persist across frames during a session!
 ; ----------------------------------------------------------------------------
 sandbox_reset_160:
-    lea     rdi, [rel g_fb160_buf]
-    xor     eax, eax
-    mov     ecx, (FB160_PAGES * 4096) / 8
-    rep     stosq
-    lea     rdi, [rel g_user_data_buf]
-    mov     ecx, 65536 / 8
-    rep     stosq
+    call    sandbox_wipe
     ; Flush TLB for fresh code fetch
     mov     rax, cr3
     mov     cr3, rax
+    ret
+
+; ----------------------------------------------------------------------------
+; Zero g_user_data_buf, g_user_stack_buf and g_fb160_buf (adjacent in .bss): all
+; Ring 3 writable memory except the visible LFB. Clobbers rax, rcx, rdi.
+; ----------------------------------------------------------------------------
+sandbox_wipe:
+    lea     rdi, [rel g_user_data_buf]
+    xor     eax, eax
+    mov     ecx, (g_fb160_buf + FB160_PAGES * 4096 - g_user_data_buf) / 8
+    rep     stosq
+    ret
+
+; Clear xmm/ymm and mm registers before Ring 3. CR4.OSXSAVE (bit 18) is set
+; only when the CPU has AVX (enable_avx2_cpu). Clobbers rax.
+sandbox_clear_simd:
+%assign i 0
+%rep 8
+    pxor    mm%+i, mm%+i
+%assign i i+1
+%endrep
+    emms
+    mov     rax, cr4
+    bt      eax, 18
+    jnc     .sse
+    vzeroall
+    ret
+.sse:
+%assign i 0
+%rep 16
+    pxor    xmm%+i, xmm%+i
+%assign i i+1
+%endrep
     ret
 
 ; ----------------------------------------------------------------------------
@@ -362,6 +383,7 @@ sandbox_run_frame160:
     xor     eax, eax
     mov     ecx, SBR_SIZE / 8
     rep     stosq
+    call    sandbox_clear_simd
 
     ; Push Frame160 exit trampoline RA at top of user stack (fast: no 64K wipe per frame!)
     lea     rax, [rel g_user_stack_buf + USER_STACK_PAGES * 4096 - 8]
@@ -414,6 +436,8 @@ sandbox_unwind_to_kernel:
     mov     es, ax
     mov     fs, ax
     mov     gs, ax
+    fninit                              ; Ring 3 can change both control words
+    ldmxcsr [rel kernel_mxcsr]
     mov     dword [rel g_sandbox_active], 0
     mov     rsp, [rel g_sandbox_kernel_rsp]
     pop     r15
@@ -675,6 +699,8 @@ isr_spurious:
 ; Read-only Strings
 ; ============================================================================
 section .rodata
+align 4
+kernel_mxcsr:   dd 0x00001F80
 msg_kpanic:     db 10, "[KERNEL PANIC] Ring 0 Exception vec=0x", 0
 msg_krip:       db " RIP=0x", 0
 msg_kerr:       db " ERR=0x", 0

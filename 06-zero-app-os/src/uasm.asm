@@ -72,6 +72,9 @@ uasm_assemble:
     mov     qword [rel g_uasm_err_msg], 0
 
     mov     r12, rdi                    ; cur cursor in source
+    mov     rdi, rdx                    ; the last program must not follow this one
+    xor     eax, eax
+    rep     stosb
     mov     r13, [rel u_src_end]        ; end of source
 
 .line_lp:

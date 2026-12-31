@@ -5,6 +5,7 @@ import argparse
 import os
 import select
 import subprocess
+import tempfile
 import time
 
 PROMPT = b"zero-app> "
@@ -127,6 +128,139 @@ def check_src_buf_bounds(vm, pending):
     print("PASS eval160/asm: empty lines respect ASM_SRC_MAX buffer bound", flush=True)
 
 
+def eval160(vm, pending, source):
+    vm.stdin.write(b"eval160 1 0 00\n")
+    read_until(vm.stdout, pending, b"EVAL_READY\n")
+    vm.stdin.write(source + b"END\n")
+    output = read_until(vm.stdout, pending, PROMPT)
+    return dict(field.split(b"=", 1) for line in output.splitlines() if line.startswith(b"EVAL_OK ")
+                for field in line.split()[1:]) or output
+
+
+def run_asm(vm, pending, source):
+    vm.stdin.write(b"asm\n")
+    read_until(vm.stdout, pending, b"'END':\n")
+    vm.stdin.write(source + b"END\n")
+    return read_until(vm.stdout, pending, PROMPT)
+
+
+# Every page an app can write except the screen: data, stack, 160x120 back-buffer.
+# The word at the top of the stack is the exit trampoline, so stop below it.
+APP_MEMORY = ((0x10100000, 0x100000), (0x10300000, 0xfff0), (0x20400000, 19 * 4096))
+
+
+def sweep(body):
+    out = b""
+    for i, (base, size) in enumerate(APP_MEMORY):
+        out += (f"mov r8,{base:#x}\nmov r9,{base + size:#x}\nloop{i}:\n{body}\n"
+                f"add r8,8\ncmp r8,r9\njb loop{i}\n").encode()
+    return out
+
+
+def check_app_residue(vm, pending):
+    fill = sweep("mov [r8],r9")
+    scan = sweep("cmp qword [r8],0\njne leaked")
+    exits = {"eval160": (b"xor eax,eax\nret\n", b"xor eax,eax\nret\nleaked:\nmov eax,1\nret\n"),
+             "asm": (b"exit 40\n", b"exit 41\nleaked:\nexit 42\n")}
+    for writer in exits:
+        for reader in exits:
+            if writer == "asm":
+                output = run_asm(vm, pending, fill + exits["asm"][0])
+                assert b"EXIT code=40" in output, output
+            else:
+                assert eval160(vm, pending, fill + exits["eval160"][0])[b"exit"] == b"0"
+            if reader == "asm":
+                output = run_asm(vm, pending, scan + exits["asm"][1])
+                clean = b"EXIT code=41" in output
+            else:
+                output = eval160(vm, pending, scan + exits["eval160"][1])
+                clean = output[b"exit"] == b"0"
+            if not clean:
+                raise RuntimeError(f"{reader} app read data left by {writer} app: {output!r}")
+    print("PASS isolation: data, stack and back-buffer are clear for the next app", flush=True)
+
+    # Machine code of a longer program must not stay mapped behind a shorter one.
+    assert eval160(vm, pending, b"xor eax,eax\nret\n" + b"mov rax,0x1122334455667788\n" * 400)[b"exit"] == b"0"
+    fields = eval160(vm, pending, b"""mov r8,0x10010100
+mov r9,0x10020000
+scan:
+cmp qword [r8],0
+jne leaked
+add r8,8
+cmp r8,r9
+jb scan
+xor eax,eax
+ret
+leaked:
+mov eax,1
+ret
+""")
+    if fields[b"exit"] != b"0":
+        raise RuntimeError(f"code of the previous app is still mapped: {fields!r}")
+    print("PASS isolation: old machine code is cleared", flush=True)
+
+
+def hidden(code):
+    """Run up to 8 bytes the assembler has no mnemonic for, placed in an immediate."""
+    assert len(code) == 8
+    return (f"mov rbx,{int.from_bytes(code, 'little'):#x}\nxor edi,edi\npush rdi\n"
+            "mov rcx,0x10010002\npush rcx\nret\n").encode()
+
+
+def check_simd_state(vm, pending):
+    # One app loads a marker into the register, the next stores the register into the
+    # picture. Any lit pixel came from outside that app. 31 c0 cd 80 returns 0.
+    store = b"mov dword [r15],0x55aa55aa\n"
+    entry = 0x10010000 + 7 + 2            # after the 7-byte store, at the immediate
+    for name, load, save in (("xmm0", b"\x41\x0f\x10\x07", b"\x41\x0f\x11\x07"),    # movups
+                             ("mm0", b"\x41\x0f\x6f\x07", b"\x41\x0f\x7f\x07")):    # movq
+        program = store + hidden(load + b"\x31\xc0\xcd\x80").replace(b"0x10010002", f"{entry:#x}".encode())
+        fields = eval160(vm, pending, program)
+        assert fields[b"exit"] == b"0" and fields[b"nonbg0"] == b"1", fields
+        fields = eval160(vm, pending, hidden(save + b"\x31\xc0\xcd\x80"))
+        if fields[b"nonbg0"] != b"0":
+            raise RuntimeError(f"{name} survived from the previous app: {fields!r}")
+    # ldmxcsr [rsp] with 0 unmasks every exception; stmxcsr in the next app must see 0x1f80.
+    fields = eval160(vm, pending, hidden(b"\x0f\xae\x14\x24\x31\xc0\xcd\x80"))
+    assert fields[b"exit"] == b"0", fields
+    fields = eval160(vm, pending, hidden(b"\x41\x0f\xae\x1f\x31\xc0\xcd\x80"))
+    if fields[b"nonbg0"] != b"1":
+        raise RuntimeError(f"an app's MXCSR stayed in effect: {fields!r}")
+    print("PASS isolation: xmm, mm and MXCSR are reset between apps", flush=True)
+
+
+def check_smep(kernel):
+    """CR4.SMEP (bit 20) is set when the CPU has it; a CPU that lacks it still boots."""
+    for cpu, expected in (("max", 1), ("max,-smep", 0)):
+        with tempfile.TemporaryDirectory() as temp:
+            log = os.path.join(temp, "serial")
+            # A header without weights: enough for the kernel to start the second CPU.
+            model = os.path.join(temp, "model")
+            with open(model, "wb") as file:
+                file.write(b"ZAPP5M01".ljust(136, b"\0") + (2000000).to_bytes(8, "little"))
+                file.truncate(2000000)
+            cmd = ["qemu-system-x86_64", "-machine", "pc", "-accel", "tcg", "-cpu", cpu,
+                   "-m", "1536M", "-smp", "2", "-initrd", model, "-vga", "std", "-display", "none", "-monitor", "stdio",
+                   "-serial", f"file:{log}", "-nic", "none", "-no-reboot", "-kernel", kernel]
+            with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as vm:
+                try:
+                    deadline = time.monotonic() + 20
+                    while not os.path.exists(log) or PROMPT not in open(log, "rb").read():
+                        if time.monotonic() > deadline or vm.poll() is not None:
+                            raise RuntimeError(f"-cpu {cpu} did not reach the prompt")
+                        time.sleep(.05)
+                    pending = bytearray()
+                    read_until(vm.stdout, pending, b"(qemu) ")
+                    vm.stdin.write(b"info registers -a\n")
+                    output = read_until(vm.stdout, pending, b"\n(qemu) ")
+                finally:
+                    vm.kill()
+        bits = [int(part[:8], 16) >> 20 & 1 for part in output.split(b"CR4=")[1:]]
+        if bits != [expected] * 2:
+            raise RuntimeError(f"-cpu {cpu}: SMEP per CPU is {bits}, expected {expected}")
+        print(f"PASS -cpu {cpu}: SMEP={expected} on both CPUs", flush=True)
+
+
 def smoke(kernel):
     cmd = [
         "qemu-system-x86_64", "-machine", "pc", "-accel", "tcg", "-cpu", "max",
@@ -145,6 +279,8 @@ def smoke(kernel):
             check_byte_mov(vm, pending)
             check_df_cleared(vm, pending)
             check_src_buf_bounds(vm, pending)
+            check_app_residue(vm, pending)
+            check_simd_state(vm, pending)
 
             for command, expected in (
                 (b"help", b"Commands:"),
@@ -207,6 +343,7 @@ def main():
     args = parser.parse_args()
     try:
         smoke(args.kernel)
+        check_smep(args.kernel)
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
         parser.exit(1, f"QEMU smoke test failed: {exc}\n")
 

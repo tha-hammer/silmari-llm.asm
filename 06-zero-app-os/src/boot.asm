@@ -9,6 +9,7 @@ extern _bss_start
 extern _bss_end
 extern kernel_main
 extern enable_avx2_cpu
+extern enable_smep_cpu
 extern isr_exception_handler
 extern isr_apic_timer
 extern isr_user_exit
@@ -231,6 +232,7 @@ long_mode_start:
     fninit
     ldmxcsr [rel default_mxcsr]
     call    enable_avx2_cpu
+    call    enable_smep_cpu
 
     ; Setup 64-bit TSS and load TR (0x28)
     call    tss_setup_and_load

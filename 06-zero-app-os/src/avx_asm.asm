@@ -10,6 +10,7 @@ extern idt64_ptr
 extern g_apic_base
 
 global enable_avx2_cpu
+global enable_smep_cpu
 global zapp_read_tsc
 global zapp_cpuid_raw
 global zapp_load_idt
@@ -48,6 +49,26 @@ enable_avx2_cpu:
     xor edx, edx
     xsetbv
 
+.done:
+    pop rbx
+    ret
+
+; void enable_smep_cpu(void)
+; Stops Ring 0 from executing user pages (CR4.SMEP) if CPUID.7.0:EBX bit 7 is set.
+enable_smep_cpu:
+    push rbx
+    xor eax, eax
+    cpuid
+    cmp eax, 7
+    jb .done
+    mov eax, 7
+    xor ecx, ecx
+    cpuid
+    test ebx, (1 << 7)
+    jz .done
+    mov rax, cr4
+    or  rax, (1 << 20)
+    mov cr4, rax
 .done:
     pop rbx
     ret

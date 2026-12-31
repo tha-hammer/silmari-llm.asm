@@ -45,6 +45,7 @@ extern gdt64_ptr
 extern g_apic_base
 extern ap_trampoline_start
 extern ap_trampoline_end
+extern enable_smep_cpu
 extern enable_avx2_cpu
 extern zapp_load_idt
 extern isr_ipi_wake
@@ -277,6 +278,7 @@ zapp_ap_c_entry:
     mov     r12, rdi                        ; r12 = tid
 
     call    enable_avx2_cpu
+    call    enable_smep_cpu
     call    zapp_load_idt
 
     ; Enable AP Local APIC (spurious vec 0xFF) and mask AP local timer
