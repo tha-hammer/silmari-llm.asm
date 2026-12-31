@@ -523,6 +523,7 @@ m3_tok_encode_bpe:
     mov rdx,rax
     imul rdx,rsi
     shr rdx,M3_HT_SHIFT
+    mov r12,rdx                         ; start slot
 .probe_lp:
     mov rdi,rdx
     shl rdi,4
@@ -533,7 +534,9 @@ m3_tok_encode_bpe:
     je .found
     inc rdx
     and rdx,r14
-    jmp .probe_lp
+    cmp rdx,r12                         ; the whole table seen: no empty slot
+    jne .probe_lp
+    jmp .scan_next
 .found:
     cmp r8d,ebp
     jae .scan_next
@@ -669,6 +672,41 @@ m3_forward:
     pop rbx
     ret
 
+%include "../../shared/constants.inc"
+%include "../../shared/model_check.inc"
+%include "../kernels/sm86/dense/asmbin_v2_check.inc"
+%include "../../shared/model_check_msgs.inc"
+ASMBIN_V2_MSGS
+m3e_layers: db "error: more than 31 layers do not fit the M3 QMD slots",10,0
+m3e_shape:  db "error: M3 runs dim 1024 with hidden_dim and n_heads*128 multiples of 1024",10,0
+
+; m3_check_model(rdi=MODEL.DAT, rsi=bytes) -> rax=0 or an error line.
+; asmbin_v2_check, then what m3_init's kernels and fixed buffers take.
+%define M3_QMD_SLOTS        160
+; the largest accepted model's activations, logits, argmax scratch and padding
+%if 4*(2*(1024 + 2*128*128 + MODEL_MAX_K) + ASMBIN_V2_MAX_VOCAB) + 4096 > 2*1024*1024
+%error activations do not fit the 2 MiB page m3_init allocates
+%endif
+m3_check_model:
+    call asmbin_v2_check                ; keeps rdi
+    test rax,rax
+    jnz .ret
+    lea rax,[rel m3e_layers]
+    cmp dword [rdi+HDR_N_LAYERS],(M3_QMD_SLOTS-5)/5 ; 5 QMDs a layer + 5
+    ja .ret
+    ; the fused RMSNorm kernels read exactly 1024 floats, k_matvec_q8_0_4w
+    ; (o_proj, down_proj) steps 1024 columns and never tests for 0 steps
+    lea rax,[rel m3e_shape]
+    cmp dword [rdi+HDR_DIM],1024
+    jne .ret
+    test dword [rdi+HDR_HIDDEN_DIM],1023
+    jnz .ret
+    test dword [rdi+HDR_N_HEADS],7
+    jnz .ret
+    xor eax,eax
+.ret:
+    ret
+
 ; ============================================================================
 ; m3_init() -> parses MODEL.DAT, uploads weights/SASS/RoPE to GDDR6X, bakes
 ;              145-QMD DEPENDENT_QMD0 chains. Returns eax=1 ok / 0 fail.
@@ -690,12 +728,11 @@ m3_init:
     mov r14,[payloads+8]                ; MODEL.DAT size
     test r15,r15
     jz .no_model
-    cmp r14,128
-    jb .no_model
-    cmp dword [r15+M3_HDR_MAGIC],0x4c4d5341
-    jne .no_model
-    cmp dword [r15+M3_HDR_VERSION],2
-    jne .no_model
+    mov rdi,r15
+    mov rsi,r14
+    call m3_check_model                 ; before any header field is used
+    test rax,rax
+    jnz .bad_model
 
     say k_m3_start
 
@@ -1364,6 +1401,10 @@ m3_init:
     mov eax,1
     jmp .out
 
+.bad_model:
+    mov rdi,rax
+    call puts
+    jmp .err
 .no_model:
     say k_m3_nomodel
 .err:

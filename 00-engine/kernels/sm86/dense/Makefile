@@ -38,7 +38,7 @@ OBJS := \
 	$(BUILD)/pretok.o \
 	$(BUILD)/math.o
 
-.PHONY: all clean test-hello test-gguf-cpu test-sampling test-prompt-file test-audit test-emu-audit test-f16-sse2 test-sse2-parity test-sse2-westmere verify-sse2 test-prefill-repeat test-fusion test-splitk FORCE
+.PHONY: all clean test-hello test-asmbin-loader test-gguf-cpu test-sampling test-prompt-file test-audit test-emu-audit test-f16-sse2 test-sse2-parity test-sse2-westmere verify-sse2 test-prefill-repeat test-fusion test-splitk FORCE
 
 all: $(BUILD)/asm-llm-gpu
 
@@ -72,7 +72,7 @@ $(BUILD)/gguf_loader.o: gguf_loader.asm gguf_consts.inc $(SHARED)/constants.inc 
 $(BUILD)/tokenizer_gguf.o: tokenizer_gguf.asm pretokenizer.inc unicode_categories.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/gpu_model.o: gpu_model.asm $(BUILD)/sass.flags $(BUILD)/isa.flags $(BUILD)/q4k.flags gguf_consts.inc nvrm_consts.inc $(SHARED)/constants.inc | $(BUILD)
+$(BUILD)/gpu_model.o: gpu_model.asm asmbin_v2_check.inc $(SHARED)/model_check.inc $(SHARED)/model_check_msgs.inc $(BUILD)/sass.flags $(BUILD)/isa.flags $(BUILD)/q4k.flags gguf_consts.inc nvrm_consts.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/main.o: main.asm $(BUILD)/sass.flags $(BUILD)/isa.flags prompt_file.inc chat_io.inc $(SHARED)/constants.inc | $(BUILD)
@@ -106,6 +106,15 @@ test-gguf-cpu: $(BUILD)/test_gguf_loader
 test-sampling: $(BUILD)/sampling.o $(BUILD)/math.o $(BUILD)/syscalls.o
 	$(LD) -shared -Bsymbolic -z noexecstack -o $(BUILD)/test-sampling.so $^
 	python3 test_sampling.py $(BUILD)/test-sampling.so
+
+# Damaged .asmbin v2 files against the header check and the built engines; no GPU.
+$(BUILD)/test_asmbin_check.so: test_asmbin_check.asm asmbin_v2_check.inc $(SHARED)/model_check.inc $(SHARED)/model_check_msgs.inc $(SHARED)/constants.inc $(BUILD)/isa.flags | $(BUILD)
+	$(NASM) $(NASMFLAGS) -o $(@:.so=.o) $<
+	$(LD) -shared -Bsymbolic -z noexecstack -o $@ $(@:.so=.o)
+
+test-asmbin-loader: $(BUILD)/test_asmbin_check.so $(BUILD)/asm-llm-gpu $(BUILD)/asm-llm-gpu-trace
+	$(MAKE) -C ../multi-arch all build/multi-arch-trace
+	python3 -B test_asmbin_loader.py $^ $(addprefix ../multi-arch/build/,multi-arch multi-arch-trace)
 
 $(BUILD)/test_prompt_file.o: test_prompt_file.asm prompt_file.inc $(SHARED)/constants.inc $(BUILD)/isa.flags | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<

@@ -13,6 +13,7 @@ default rel
 
 %include "constants.inc"
 %include "gguf_consts.inc"
+extern write_cstr
 extern gg_parse, gg_upload, gg_layer_tensors, gg_has_norm, gg_has_bias, gg_arch
 extern gg_weights_size, gg_layers_offset, gg_norm_offset, gg_output_offset
 extern gg_emb, gg_out, gg_tied_embeddings
@@ -1679,6 +1680,13 @@ bake_bp_rmsnorm_f16:
     pop     rbx
     ret
 
+%include "model_check.inc"
+%include "asmbin_v2_check.inc"
+section .rodata
+%include "model_check_msgs.inc"
+ASMBIN_V2_MSGS
+section .text
+
 ; ============================================================================
 ; int64 gpu_model_init(const char *asmbin_path, uint64 max_seq_override, uint32 gpu_idx)
 ; rdi = path, rsi = max_seq_override (0 = default 2048), edx = gpu_idx
@@ -1760,13 +1768,12 @@ gpu_model_init:
     mov     [rbx+CTX_MAX_SEQ],rax
     jmp     .arena
 .asmbin:
-    cmp     r14,112
-    jb      .err_hdr
+    mov     rdi, r15
+    mov     rsi, r14
+    call    asmbin_v2_check             ; before any header field is used
+    test    rax, rax
+    jnz     .err_model
     mov     dword [gg_has_norm],1
-    cmp     dword [r15 + HDR_MAGIC], ASMBIN_MAGIC
-    jne     .err_hdr
-    cmp     dword [r15 + HDR_VERSION], ASMBIN_VERSION_V2
-    jne     .err_hdr
 
     mov     [rbx + CTX_MMAP_BASE], r15
     mov     [rbx + CTX_MMAP_SIZE], r14
@@ -4175,6 +4182,9 @@ gpu_model_init:
             jmp .ret
 .err_mmap:  mov rax, -3
             jmp .ret
+.err_model: mov     rsi, rax                ; asmbin_v2_check's line
+            mov     edi, 2
+            call    write_cstr
 .err_hdr:   mov rax, -4
             jmp .ret
 .err_arena: mov rax, -5

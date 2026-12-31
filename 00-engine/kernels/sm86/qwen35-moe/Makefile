@@ -264,10 +264,13 @@ test-block-attention:
 	python3 -B tests/test_blocks.py $(BUILD)/flat $(BUILD)/wide-paged
 
 .PHONY: test-gguf-ple
-test-gguf-ple: tests/test_gguf_ple.asm gguf_qwen35.asm | $(BUILD)
+test-gguf-ple: tests/test_gguf_ple.asm tests/ple_guard.asm gguf_qwen35.asm $(BUILD)/qwen35 | $(BUILD)
 	$(ASM) -o $(BUILD)/gguf-ple.o $<
 	ld -z noexecstack $(BUILD)/gguf-ple.o -o $(BUILD)/gguf-ple
 	timeout 10 $(BUILD)/gguf-ple
+	$(ASM) -o $(BUILD)/ple-guard.o tests/ple_guard.asm
+	ld -z noexecstack $(BUILD)/ple-guard.o -o $(BUILD)/ple-guard
+	python3 -B tests/test_ple_guard.py $(BUILD)/ple-guard $(BUILD)/qwen35
 
 .PHONY: test-serve-replay
 test-serve-replay: $(BUILD)/syscalls.o $(BUILD)/tokenizer.o $(BUILD)/pretok.o

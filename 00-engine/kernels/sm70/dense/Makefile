@@ -43,7 +43,7 @@ $(BUILD)/gguf_loader.o: gguf_loader.asm $(BASE)/gguf_consts.inc $(SHARED)/consta
 $(BUILD)/tokenizer_gguf.o: $(BASE)/tokenizer_gguf.asm $(BASE)/pretokenizer.inc $(BASE)/unicode_categories.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/gpu_model.o: gpu_model.asm $(BASE)/gguf_consts.inc nvrm_consts.inc $(SHARED)/constants.inc | $(BUILD)
+$(BUILD)/gpu_model.o: gpu_model.asm $(BASE)/asmbin_v2_check.inc $(SHARED)/model_check.inc $(SHARED)/model_check_msgs.inc $(BASE)/gguf_consts.inc nvrm_consts.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/main.o: main.asm $(BASE)/chat_io.inc serve_abi.inc $(SHARED)/constants.inc | $(BUILD)
@@ -74,8 +74,13 @@ $(BUILD)/test_gguf_loader.o: test_gguf_loader.asm $(SHARED)/constants.inc | $(BU
 $(BUILD)/test_gguf_loader: $(BUILD)/test_gguf_loader.o $(BUILD)/math.o $(BUILD)/gguf_loader.o $(BUILD)/tokenizer_gguf.o $(BUILD)/tokenizer.o $(BUILD)/pretok.o $(BUILD)/syscalls.o
 	$(LD) $(LDFLAGS) -o $@ $^
 
-test-gguf-cpu: $(BUILD)/test_gguf_loader
+$(BUILD)/test_asmbin_check.so: $(BASE)/test_asmbin_check.asm $(BASE)/asmbin_v2_check.inc $(SHARED)/model_check.inc $(SHARED)/model_check_msgs.inc | $(BUILD)
+	$(NASM) $(NASMFLAGS) -o $(@:.so=.o) $<
+	$(LD) -shared -Bsymbolic -z noexecstack -o $@ $(@:.so=.o)
+
+test-gguf-cpu: $(BUILD)/test_gguf_loader $(BUILD)/test_asmbin_check.so $(BUILD)/asm-llm-gpu
 	python3 $(BASE)/test_gguf_loader.py $<
+	python3 -B $(BASE)/test_asmbin_loader.py $(BUILD)/test_asmbin_check.so $(BUILD)/asm-llm-gpu
 
 test-sampling: $(BUILD)/sampling.o $(BUILD)/math.o $(BUILD)/syscalls.o
 	$(LD) -shared -Bsymbolic -z noexecstack -o $(BUILD)/test-sampling.so $^

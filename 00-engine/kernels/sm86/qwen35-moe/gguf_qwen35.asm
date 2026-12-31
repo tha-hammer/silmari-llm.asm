@@ -68,6 +68,55 @@ gg_string:
     NEED rax
     add rsi, rax
     ret
+; Skip a type tag and its value at RSI. Clobbers rax, rcx, rdx, rdi.
+gg_skip_value:
+    NEED 4
+    lodsd
+    mov ecx,1
+    cmp eax,9
+    jne .values
+    NEED 12
+    lodsd
+    mov rcx,[rsi]
+    add rsi,8
+.values:
+    cmp eax,12
+    ja fail_gguf
+    cmp eax,8
+    je .strings
+    lea rdi,[meta_width]
+    movzx eax,byte [rdi+rax]
+    test eax,eax
+    jz fail_gguf
+    mul rcx
+    test rdx,rdx
+    jnz fail_gguf
+    NEED rax
+    add rsi,rax
+    ret
+.strings:
+    test rcx,rcx
+    jz .done
+    call gg_string
+    dec rcx
+    jmp .strings
+.done:
+    ret
+; RAX = general.alignment's type tag, or 0 if absent -> RCX = alignment.
+gg_align_value:
+    mov ecx,32
+    test rax,rax
+    jz .ret
+    cmp dword [rax],4
+    jne fail_gguf
+    mov ecx,[rax+4]
+    test ecx,ecx
+    jz fail_gguf
+    lea edx,[rcx-1]
+    test edx,ecx
+    jnz fail_gguf
+.ret:
+    ret
 gg_open:
 %ifdef QWEN4_GSQ
     mov byte [gsq_iq],0
@@ -121,37 +170,7 @@ gg_open:
     mov [r15],rsi
     call gg_string
     mov [r15+8],rsi
-    NEED 4
-    lodsd
-    mov ecx,1
-    cmp eax,9
-    jne .values
-    NEED 12
-    lodsd
-    mov rcx,[rsi]
-    add rsi,8
-.values:
-    cmp eax,12
-    ja fail_gguf
-    cmp eax,8
-    je .strings
-    lea rdi,[meta_width]
-    movzx eax,byte [rdi+rax]
-    test eax,eax
-    jz fail_gguf
-    mul rcx
-    test rdx,rdx
-    jnz fail_gguf
-    NEED rax
-    add rsi,rax
-    jmp .next
-.strings:
-    test rcx,rcx
-    jz .next
-    call gg_string
-    dec rcx
-    jmp .strings
-.next:
+    call gg_skip_value
     add r15,16
     dec r14
     jmp .meta
@@ -222,18 +241,7 @@ gg_open:
     mov r13,rsi
     lea rdi,[key_alignment]
     call gg_meta
-    mov ecx,32
-    test rax,rax
-    jz .align
-    cmp dword [rax],4
-    jne fail_gguf
-    mov ecx,[rax+4]
-    test ecx,ecx
-    jz fail_gguf
-    lea edx,[rcx-1]
-    test edx,ecx
-    jnz fail_gguf
-.align:
+    call gg_align_value
     sub r13,[file_base]
     lea r13,[r13+rcx-1]
     neg rcx
@@ -320,16 +328,13 @@ gg_parse_ple_mem:
     push r13
     push r14
     push r15
+    push qword [file_end]               ; NEED checks against file_end
     mov [ple_file_base],rdi
     lea rax,[rdi+rsi]
     mov [ple_file_end],rax
+    mov [file_end],rax
     mov rsi,rdi
-    cmp qword [ple_file_end],rdi
-    jbe fail_gguf
-    mov rdx,[ple_file_end]
-    sub rdx,rsi
-    cmp rdx,24
-    jb fail_gguf
+    NEED 24
     lodsd
     cmp eax,0x46554747
     jne fail_gguf
@@ -340,54 +345,20 @@ gg_parse_ple_mem:
     mov r12,rax
     lodsq                           ; n_meta
     mov r14,rax
-    mov r15d,32                     ; default alignment
+    xor r15d,r15d                   ; general.alignment's type tag
 .pmeta:
     test r14,r14
     jz .ptensors
-    ; key string
-    mov rbx,rsi
-    lodsq
-    add rsi,rax
-    lodsd                           ; value type
-    mov ecx,1
-    cmp eax,9
-    jne .pval
-    lodsd
-    mov rcx,[rsi]
-    add rsi,8
-.pval:
-    cmp eax,8
-    je .pstr
-    ; check general.alignment (type 4)
-    cmp eax,4
-    jne .pskip
-    cmp rcx,1
-    jne .pskip
-    push rax                        ; gg_equal clobbers rcx and al: keep
-    push rcx                        ; the type and count for .pskip
+    mov rbx,rsi                     ; key
+    call gg_string
+    mov r13,rsi                     ; type tag
+    call gg_skip_value
     push rsi
     mov rsi,rbx
     lea rdi,[key_alignment]
     call gg_equal
     pop rsi
-    pop rcx
-    pop rax
-    jne .pskip
-    mov r15d,[rsi]
-.pskip:
-    lea rdi,[meta_width]
-    movzx eax,byte [rdi+rax]
-    mul rcx
-    add rsi,rax
-    jmp .pnext
-.pstr:
-    test rcx,rcx
-    jz .pnext
-    lodsq
-    add rsi,rax
-    dec rcx
-    jmp .pstr
-.pnext:
+    cmove r15,r13
     dec r14
     jmp .pmeta
 .ptensors:
@@ -399,10 +370,15 @@ gg_parse_ple_mem:
     test r12,r12
     jz .pdone
     mov rbx,rsi                     ; length-prefixed name
-    lodsq
-    add rsi,rax
-    lodsd                           ; ndim
+    call gg_string
+    NEED 4
+    lodsd                           ; ndim, 1..4
+    lea ecx,[rax-1]
+    cmp ecx,3
+    ja fail_gguf
     mov ecx,eax
+    lea rax,[rcx*8+12]              ; dims, type, offset
+    NEED rax
     push rbp
     xor ebp,ebp                     ; ne0
     mov eax,1                       ; ne1
@@ -463,7 +439,8 @@ gg_parse_ple_mem:
     test r11d,r11d
     jz fail_gguf
     ; align data_base relative to ple_file_base
-    mov rcx,r15
+    mov rax,r15
+    call gg_align_value
     sub rsi,[ple_file_base]
     lea rsi,[rsi+rcx-1]
     neg rcx
@@ -482,6 +459,7 @@ gg_parse_ple_mem:
     mov [ple_table_base],rsi
     mov [ple_table_rows],r9
     mov [ple_row_bytes],r10
+    pop qword [file_end]
     pop r15
     pop r14
     pop r13

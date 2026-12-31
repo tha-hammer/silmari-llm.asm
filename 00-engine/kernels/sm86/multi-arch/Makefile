@@ -16,6 +16,12 @@ build/%.o: %.asm
 	$(ASM) -MD $(@:.o=.d) -o $@ $<
 build/multi-arch: $(OBJS)
 	ld -static -nostdlib -s -z noexecstack -o $@ $^
+# the engine on the tracing NVRM (../../../tools/trace): runs without a GPU
+build/trace_nvrm.o: ../../../tools/trace/trace_nvrm.asm
+	@mkdir -p $(dir $@)
+	nasm -Werror -f elf64 -o $@ $<
+build/multi-arch-trace: build/trace_nvrm.o $(OBJS)
+	ld -static -nostdlib -z noexecstack -z muldefs -o $@ $^
 audit: all
 	python3 audit.py
 clean:

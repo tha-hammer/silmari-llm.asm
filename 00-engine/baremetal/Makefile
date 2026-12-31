@@ -24,7 +24,7 @@ USB_OUT ?= build/llm-asm-$(TARGET)-usb.img
 NVIDIA ?= build/open-gpu-kernel-modules-610.43.02
 NVPROBE := build/nvprobe
 
-.PHONY: all qwen35-efi iso usb-img media boot verify test-net clean fuzz fuzz-replay nvprobe nvprobe-audit bmnet bmnet-test netprobe netprobe-test bmload test-bmload bmload-test bmb-media bmb-blobs-test bmb bmb-audit bmb-audit-all bmb-sim-m1 bmb-sim-m2 ehsim ehsim-test m3blob m3sim m3hw m3hw-audit m5blob m5sim m5sim-test m5hw m5hw-audit nv23-m1 nv23-m1-audit nv23-m1-native-test nv23-m1-sim
+.PHONY: all qwen35-efi iso usb-img media boot verify test-net clean fuzz fuzz-replay nvprobe nvprobe-audit bmnet bmnet-test netprobe netprobe-test bmload test-bmload test-m3-model bmload-test bmb-media bmb-blobs-test bmb bmb-audit bmb-audit-all bmb-sim-m1 bmb-sim-m2 ehsim ehsim-test m3blob m3sim m3hw m3hw-audit m5blob m5sim m5sim-test m5hw m5hw-audit nv23-m1 nv23-m1-audit nv23-m1-native-test nv23-m1-sim
 
 NET_DEPS := $(wildcard hal/*.inc drivers/net_*/*.inc drivers/usb_xhci/*.inc net/*.inc)
 
@@ -83,8 +83,12 @@ build/nasm.flags: build/nasm.flags.force | build
 # The flat EFI loader uses intentional absolute relocations, including in its PE fixups.
 EFI_RELOC_FLAGS := $(shell { nasm -hw 2>/dev/null || nasm -h; } | awk '$$1 ~ /^reloc-abs-(dword|qword)$$/ { print "-w-" $$1 }')
 
+# the .asmbin header check, included by ga10x_m3.inc and sm86/dense/gpu_model.asm
+ASMBIN_CHECK := ../kernels/sm86/dense/asmbin_v2_check.inc \
+		../../shared/model_check.inc ../../shared/model_check_msgs.inc ../../shared/constants.inc
+
 ifneq ($(GPU_DRIVER),amd_polaris10)
-build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/$(GPU_DRIVER)/* tests/*.inc) $(NET_DEPS) build/manifest.inc build/ga102_blobs.inc build/nasm.flags
+build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/$(GPU_DRIVER)/* tests/*.inc) $(NET_DEPS) $(ASMBIN_CHECK) build/manifest.inc build/ga102_blobs.inc build/nasm.flags
 	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(TARGET_DEFINES) $(NASMFLAGS) -f bin $< -o $@
 endif
 
@@ -259,6 +263,17 @@ build/libbmload_test.so: tests/native_bmload_test.asm load/sha256.inc load/sha25
 	nasm -Werror -f elf64 -I. -I$(GEN)/ -I../kernels/sm86/dense/ -I../../shared/ $< -o build/native_bmload_test.o
 	ld -shared -Bsymbolic -z noexecstack -o $@ build/native_bmload_test.o
 
+# The real m3_init on damaged MODEL.DAT files in host memory; no GPU or firmware.
+build/libm3_model_test.so: tests/native_m3_model.asm drivers/nvidia_ga10x/ga10x_m3.inc drivers/nvidia_ga10x/ga10x_m2.inc data.inc state.inc $(ASMBIN_CHECK) | build
+	grep '^%define M2_' drivers/nvidia_ga10x/ga10x_m2.inc > build/m2_defs.inc
+	sed -n '/^m3_f_one:/,/^m3_d_e10:/p' data.inc > build/m3_data.inc
+	nasm -Werror -f elf64 $< -o build/native_m3_model.o
+	ld -shared -Bsymbolic -z noexecstack -o $@ build/native_m3_model.o
+
+test-m3-model: build/libm3_model_test.so tests/test_m3_model.py
+	python3 -B tests/test_m3_model.py $<
+
+test-bmload: test-m3-model
 test-bmload: build/libbmload_test.so tests/test_bmload.py
 	python3 tests/test_bmload.py build/libbmload_test.so
 
@@ -538,6 +553,8 @@ $(M3B)/%.o: $(M3_DENSE)/%.asm m3/bm_syscall.mac
 $(M3B)/%.o: $(M3_SHARED)/%.asm m3/bm_syscall.mac
 	mkdir -p $(@D)
 	$(M3_NASM) -P m3/bm_syscall.mac $< -o $@
+$(M3B)/gpu_model.o: $(ASMBIN_CHECK)
+
 $(M3B)/bm_dense_main.o: m3/bm_dense_main.asm m3/m3_env.inc
 	mkdir -p $(@D)
 	$(M3_NASM) $< -o $@

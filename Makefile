@@ -322,7 +322,7 @@ $(FAST_Q8_STAMP): | $(BUILD)
 $(CHAT_SESSIONS_STAMP): | $(BUILD)
 	rm -f $(BUILD)/.chat_sessions_* && touch $@
 
-$(BUILD)/%.o: $(SHARED_DIR)/%.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(SHARED_DIR)/sse2_compat.inc $(FAST_Q8_STAMP) | $(BUILD)
+$(BUILD)/%.o: $(SHARED_DIR)/%.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(SHARED_DIR)/sse2_compat.inc $(SHARED_DIR)/model_check.inc $(SHARED_DIR)/model_check_msgs.inc $(FAST_Q8_STAMP) | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
 # SSE2=1 links the SSE2 kernels (shared/matmul_sse2.asm) under the same object name
@@ -355,7 +355,7 @@ $(P1_QWEN35_BUILD):
 p1-qwen35-isa:
 	@test "$(AVX1)" != 1 -a "$(SSE2)" != 1 || { echo "inference-qwen35 needs AVX2+FMA+F16C" >&2; exit 2; }
 
-$(P1_QWEN35_BUILD)/%.o: $(SHARED_DIR)/%.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(SHARED_DIR)/sse2_compat.inc $(FAST_Q8_STAMP) | p1-qwen35-isa $(P1_QWEN35_BUILD)
+$(P1_QWEN35_BUILD)/%.o: $(SHARED_DIR)/%.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(SHARED_DIR)/sse2_compat.inc $(SHARED_DIR)/model_check.inc $(SHARED_DIR)/model_check_msgs.inc $(FAST_Q8_STAMP) | p1-qwen35-isa $(P1_QWEN35_BUILD)
 	$(NASM) $(P1_QWEN35_AFLAGS) $< -o $@
 
 $(P1_QWEN35_BUILD)/main.o: $(P1_DIR)/main.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(SHARED_DIR)/sse2_compat.inc $(FAST_Q8_STAMP) | p1-qwen35-isa $(P1_QWEN35_BUILD)
@@ -466,7 +466,7 @@ $(foreach m,usb2ps2 xhci xhci_drivers_hid,$(OS_BUILD)/$(m).o): $(OS_BUILD)/%.o: 
 $(OS_BUILD)/tp_run_selftest.o: $(P2_DIR)/tp_run_selftest.asm | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
-$(OS_BUILD)/transformer.o: $(SHARED_DIR)/transformer.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(SHARED_DIR)/sse2_compat.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
+$(OS_BUILD)/transformer.o: $(SHARED_DIR)/transformer.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(SHARED_DIR)/sse2_compat.inc $(SHARED_DIR)/model_check.inc $(SHARED_DIR)/model_check_msgs.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
 $(OS_ELF64): $(OS_OBJS) $(P2_DIR)/linker.ld
