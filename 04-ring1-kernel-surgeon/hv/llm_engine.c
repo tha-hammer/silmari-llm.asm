@@ -745,8 +745,10 @@ int r1_llm_generate(R1LlmState *st, const char *system_msg, const char *user_msg
     if (!st->ready) return -1;
 
     uint32_t prompt_ids[R1M_MAX_SEQ];
-    int n_prompt = r1_llm_tokenize_chat(st, system_msg, user_msg, prompt_ids, R1M_MAX_SEQ - max_new_tokens - 2);
+    const int max_prompt = R1M_MAX_SEQ - max_new_tokens - 2;
+    int n_prompt = r1_llm_tokenize_chat(st, system_msg, user_msg, prompt_ids, max_prompt);
     if (prompt_toks_out) *prompt_toks_out = n_prompt;
+    if (n_prompt >= max_prompt) return -1; // full buffer: the end of the prompt may be missing
 
     // 1. Batched prefill (PREFILL_B=16 tokens per weight pass -> 12-16x faster prefill!)
     const R1MHeader *h = st->hdr;

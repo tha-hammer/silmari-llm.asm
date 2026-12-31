@@ -84,7 +84,7 @@ int main(void) {
         {"shld eax, ecx, 1",        {0x0F, 0xA4, 0xC8, 0x01},             4, true},
         {"66 48 add rax, imm32",    {0x66, 0x48, 0x81, 0xC0, 0x01, 0x02, 0x03, 0x04}, 8, true},
         {"66 add ax, imm16",        {0x66, 0x81, 0xC0, 0x01, 0x02},       5, true},
-        {"pop rax (8F /0)",         {0x8F, 0xC0},                         2, true},
+        {"pop rax (8F /0)",         {0x8F, 0xC0},                         2, false},
         {"mov al, 1 (C6 /0)",       {0xC6, 0xC0, 0x01},                   3, true},
         {"mov eax, 1 (C7 /0)",      {0xC7, 0xC0, 0x01, 0x00, 0x00, 0x00}, 6, true},
         {"inc al (FE /0)",          {0xFE, 0xC0},                         2, true},

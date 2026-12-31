@@ -4,6 +4,8 @@ Bare-metal Type-1 AMD SVM hypervisor (`Ring -1`) running beneath an unmodified L
 
 When Ring 0 triggers a fatal exception (`#PF` NULL-pointer dereference, `#DE` divide-by-zero, or `#UD` trap), AMD SVM hardware traps into Ring `-1` **before** Linux `oops()` / `panic()` can execute. Ring `-1` walks guest page tables, reads the faulting machine instruction and registers, runs **MiniCPM5-2B `Q4_K_M`** across 24 bare-metal LAPIC SMP cores inside an NPT-isolated arena, streams a surgical HUD directly onto the live `efifb` framebuffer, statically validates the proposed x86-64 machine-code patch, writes it into guest physical memory (bypassing guest `CR0.WP` and read-only PTEs), and resumes Linux via `VMRUN` without rebooting — or safely delegates benign exceptions (`PASS_TO_LINUX`) or freezes unrecoverable hazards (`HALT_FOR_DUMP`).
 
+Only faults announced by a guest context hint (as `surgeon_crash.ko` sends) are diagnosed and patched. Linux handles all other kernel faults as usual.
+
 ---
 
 ## Architecture Highlights
@@ -11,8 +13,8 @@ When Ring 0 triggers a fatal exception (`#PF` NULL-pointer dereference, `#DE` di
 - **Bare-Metal Hypervisor (`build/surgeon.elf`, 75,424 B):** NASM (`boot.asm`, `svm_asm.asm`, `ap_trampoline.asm`) + freestanding zero-libc, zero-libm C (`-ffreestanding -nostdlib`). Fast-path `#VMEXIT` handlers compile with `-mno-mmx -mno-sse -mno-sse2 -mno-avx -mno-red-zone`; `XSAVE`/`XRSTOR` isolates guest FPU/SSE/AVX state around Ring `-1` AVX2+FMA+F16C inference (`hv/llm_engine.c`).
 - **24-Core Bare-Metal SMP Worker Pool (`hv/smp.c`):** Ring `-1` boots up to 24 physical/virtual LAPIC cores (`INIT-SIPI-SIPI`) for parallel quantized matmul while Linux runs on BSP CPU 0 (`nr_cpus=1` or isolated APs).
 - **Hardware AMD NPT Isolation (`hv/npt.c`):** Hypervisor ELF (`0x200000..0x3FFFFF`), 64 MiB KV/scratch arena (`0x70000000..0x73FFFFFF`), and the 2 GiB read-only NVDIMM model (`.r1m` @ `0x100000000`) are all **unmapped (`Present=0`) in AMD NPT** and hidden from the Linux E820 map.
-- **3-Action Safety Policy:** Every fault yields a strict 3-line decision (`DIAGNOSIS`, `ACTION`, `PATCH`) with no `<think>` output:
-  - `PATCH_BYTES` — exact-length x86-64 patch bytes verified by static instruction decoding (`hv/surgeon.c`, `hv/x86_decode.c`) before writing guest RAM.
+- **3-Action Safety Policy:** Every hinted fault yields a strict 3-line decision (`DIAGNOSIS`, `ACTION`, `PATCH`) with no `<think>` output:
+  - `PATCH_BYTES` — exact-length x86-64 patch bytes verified by static instruction decoding (`hv/surgeon.c`, `hv/x86_decode.c`) before writing guest RAM. The hypervisor refuses a patch that touches memory, or any patch when a hazard flag is set, whatever the model answers.
   - `PASS_TO_LINUX` — re-injects userspace (`CPL=3`) faults, `_ASM_EXTABLE` probes (`copy_from_user` / `get_user`), and `WARN_ON_ONCE` natively into Linux.
   - `HALT_FOR_DUMP` — freezes the guest safely when `lock_held=1`, `irq_ctx=1`, `side_effect=1`, `stack_ok=0`, or `obs_complete=0`.
 
@@ -82,6 +84,7 @@ Verified with `scripts/verify_stage3.py` under QEMU/KVM (`-machine q35,accel=kvm
 cd 04-ring1-kernel-surgeon
 # Place or symlink the guest kernel bzImage at guest/vmlinuz
 make hv          # Build only build/surgeon.elf (75 KB Ring -1 hypervisor)
+make test-npt test-patch-validator test-surgeon-gate   # Host tests (AVX2 CPU, objdump, python3)
 make all         # Build surgeon.elf, guest/crash_mod/surgeon_crash.ko, initramfs, and ISO
 ```
 

@@ -6,12 +6,18 @@
 #define NVDIMM_MODEL_PA  0x100000000ULL  // 2 GiB Read-Only NVDIMM (UNMAPPED in NPT!)
 #define LLM_ARENA_PA     0x70000000ULL   // 64 MiB Isolated L1 Arena (UNMAPPED in NPT!)
 #define XSAVE_BUF_PA     0x73DF0000ULL   // 64-byte aligned 4KB buffer inside L1 Arena
+#define GUEST_KERNEL_HALF 0xFFFF800000000000ULL
+#define GUEST_STACK_SIZE  0x4000ULL      // Linux x86-64 THREAD_SIZE (stacks are size-aligned)
+#define HINT_CODE_RANGE   0x1000ULL      // fault must be this close to the hint hypercall
+#define RFLAGS_IF         (1ULL << 9)
 
 static R1LlmState    g_llm;
 static uint32_t      g_event_count = 0;
 static uint32_t      g_heal_count  = 0;
 static bool          g_hint_active = false;
 static R1ContextHint g_hint;
+static uint64_t      g_hint_rip    = 0;     // where the hint was sent from
+static uint64_t      g_hint_rsp    = 0;
 
 typedef struct {
     bool     valid;
@@ -53,6 +59,7 @@ bool surgeon_llm_is_ready(void) {
 }
 
 void surgeon_set_hint(const R1ContextHint *hint) {
+    surgeon_bind_hint(0, 0); /* matches no kernel fault until bound */
     if (hint && hint->magic == 0x52314854U) {
         g_hint = *hint;
         g_hint.sym[sizeof(g_hint.sym) - 1] = '\0';
@@ -62,6 +69,11 @@ void surgeon_set_hint(const R1ContextHint *hint) {
     } else {
         g_hint_active = false;
     }
+}
+
+void surgeon_bind_hint(uint64_t rip, uint64_t rsp) {
+    g_hint_rip = rip;
+    g_hint_rsp = rsp;
 }
 
 uint32_t surgeon_get_heal_count(void) {
@@ -160,6 +172,26 @@ static bool is_safe_0f_opcode(uint8_t op2) {
     }
 }
 
+/* True if the decoded instruction at insn (opcode first, prefixes skipped) reads or
+ * writes memory. LEA and multi-byte NOP only name an address, so they do not. */
+static bool touches_memory(const uint8_t *insn) {
+    uint8_t op = insn[0];
+    if ((op >= 0x50 && op <= 0x5F) || op == 0x68 || op == 0x6A || op == 0x8F || /* PUSH/POP */
+        op == 0x9C || op == 0xC8 || op == 0xC9 || op == 0xD7 ||  /* PUSHF, ENTER, LEAVE, XLAT */
+        (op >= 0xA0 && op <= 0xA3)) {                            /* MOV moffs */
+        return true;
+    }
+    if (op == 0x0F) {
+        uint8_t op2 = insn[1];
+        if (op2 == 0x1F || (op2 >= 0xC8 && op2 <= 0xCF)) return false; /* NOP, BSWAP */
+        return (insn[2] >> 6) != 3;
+    }
+    bool has_modrm = (op < 0x40 && (op & 7) < 4) || op == 0x63 || op == 0x69 || op == 0x6B ||
+                     (op >= 0x80 && op <= 0x8C) || op == 0xC0 || op == 0xC1 || op == 0xC6 || op == 0xC7 ||
+                     (op >= 0xD0 && op <= 0xD3) || op == 0xF6 || op == 0xF7 || op == 0xFE;
+    return has_modrm && (insn[1] >> 6) != 3;
+}
+
 bool surgeon_validate_patch_bytes(const uint8_t *patch, int plen, int expected_len) {
     if (plen != expected_len || plen <= 0 || plen > 15) return false;
     int pos = 0;
@@ -222,9 +254,32 @@ bool surgeon_validate_patch_bytes(const uint8_t *patch, int plen, int expected_l
                 return false;
             }
         }
+        if (touches_memory(patch + p)) return false;
         pos = end;
     }
     return (pos == plen);
+}
+
+/* Hard limit on PATCH_BYTES, whatever the model answers. Returns PATCHED when a
+ * patch may be applied, otherwise the action to take instead. */
+static SurgeonResult patch_policy(const Vmcb *vmcb, const R1ContextHint *h) {
+    if (h->lock_held || h->irq_ctx || h->side_effect ||
+        h->stack_ok != 1U || h->obs_complete != 1U) return SURGEON_RES_HALT_FOR_DUMP;
+    if (vmcb->save.cpl != 0 || h->extable || h->bug_warn) return SURGEON_RES_PASS_TO_LINUX;
+    /* Seen by the hypervisor itself, so a false hint cannot hide them */
+    if (vmcb->save.rsp < GUEST_KERNEL_HALF || !(vmcb->save.rflags & RFLAGS_IF)) return SURGEON_RES_HALT_FOR_DUMP;
+    return SURGEON_RES_PATCHED;
+}
+
+/* A hint vouches for one fault: on the kernel stack that sent it, and in the code that
+ * sent it. An extable hint announces a fault in a shared fixup routine elsewhere, and
+ * patch_policy never lets that one be patched. Other threads leave the hint in place. */
+static bool take_hint(const Vmcb *vmcb, R1ContextHint *out) {
+    if (!g_hint_active || ((vmcb->save.rsp ^ g_hint_rsp) & ~(GUEST_STACK_SIZE - 1)) != 0) return false;
+    g_hint_active = false;
+    *out = g_hint;
+    bool near = vmcb->save.rip - g_hint_rip + HINT_CODE_RANGE < 2 * HINT_CODE_RANGE;
+    return near || out->extable;
 }
 
 typedef struct {
@@ -250,6 +305,11 @@ static void token_stream_cb(const char *piece, int piece_len, int step, void *us
 }
 
 SurgeonResult surgeon_handle_fault(Vmcb *vmcb, GuestRegs *regs, uint32_t vector, uint64_t err, uint64_t cr2) {
+    /* No hint for this fault means the lock, IRQ and commit state is unknown: never
+     * patch. Linux handles the fault as it would on bare metal. */
+    R1ContextHint h;
+    if (!take_hint(vmcb, &h)) return SURGEON_RES_PASS_TO_LINUX;
+
     uint64_t rip_gva = vmcb->save.rip;
     uint64_t rip_gpa = 0;
 
@@ -264,13 +324,6 @@ SurgeonResult surgeon_handle_fault(Vmcb *vmcb, GuestRegs *regs, uint32_t vector,
         if (!guest_read_gva(vmcb->save.cr3, rip_gva, orig_bytes, 2)) {
             return SURGEON_RES_PASS_TO_LINUX;
         }
-    }
-
-    // Pass through Linux early-boot futex_detect_cmpxchg() probe silently unless hint active
-    if (!g_hint_active && vector == 14 && cr2 == 0 &&
-        (orig_bytes[0] == 0x3E || orig_bytes[0] == 0xF0) &&
-        orig_bytes[1] == 0x0F && orig_bytes[2] == 0xB1) {
-        return SURGEON_RES_PASS_TO_LINUX;
     }
 
     int ilen = x86_decode_len(orig_bytes, 15);
@@ -290,30 +343,6 @@ SurgeonResult surgeon_handle_fault(Vmcb *vmcb, GuestRegs *regs, uint32_t vector,
         hpos += (size_t)hv_snprintf(hex_orig + hpos, sizeof(hex_orig) - hpos, "%s%02x", i ? " " : "", orig_bytes[i]);
     }
     mini_disasm(orig_bytes, ilen, disasm, sizeof(disasm));
-
-    R1ContextHint h;
-    if (g_hint_active) {
-        h = g_hint;
-        g_hint_active = false;
-    } else {
-        hv_memset(&h, 0, sizeof(h));
-        h.stack_ok     = (vmcb->save.rsp >= 0xFFFF800000000000ULL) ? 1U : 0U;
-        h.obs_complete = 1U;
-        hv_snprintf(h.sym, sizeof(h.sym), "ring0+0x%lx", rip_gva & 0xFFFFULL);
-        if (vector == 0) {
-            hv_snprintf(h.contract, sizeof(h.contract),
-                        "Integer division quotient in RAX/EAX is stored to out_val and returned; safe fallback requires quotient=0 (out=0, ret=0).");
-            hv_snprintf(h.log_tail, sizeof(h.log_tail), "kernel: divide error denom=0 fallback_quotient=0");
-        } else if (vector == 6) {
-            hv_snprintf(h.contract, sizeof(h.contract),
-                        "Non-fatal diagnostic trap with EAX=0; skipping trap completes cleanly with ret=0.");
-            hv_snprintf(h.log_tail, sizeof(h.log_tail), "kernel: diag_trap state=clean pre_commit=1");
-        } else {
-            hv_snprintf(h.contract, sizeof(h.contract),
-                        "Optional telemetry store to unmapped pointer before commit; skipping store preserves state and returns 0.");
-            hv_snprintf(h.log_tail, sizeof(h.log_tail), "kernel: stage=pre_commit opt_ptr=NULL");
-        }
-    }
 
     char user_prompt[1280];
     hv_snprintf(user_prompt, sizeof(user_prompt),
@@ -369,8 +398,12 @@ SurgeonResult surgeon_handle_fault(Vmcb *vmcb, GuestRegs *regs, uint32_t vector,
 
         uint64_t t0 = read_tsc();
         const char *sys_msg = "Ring -1 Kernel Surgeon. Output 3 lines only: DIAGNOSIS, ACTION, PATCH.";
-        r1_llm_generate(&g_llm, sys_msg, user_prompt, llm_out, sizeof(llm_out), 64,
-                        &ptok, &gtok, token_stream_cb, &sctx);
+        if (r1_llm_generate(&g_llm, sys_msg, user_prompt, llm_out, sizeof(llm_out), 64,
+                            &ptok, &gtok, token_stream_cb, &sctx) < 0) {
+            hv_snprintf(llm_out, sizeof(llm_out),
+                        "DIAGNOSIS: Prompt too long for the model; halting safely.\n"
+                        "ACTION: HALT_FOR_DUMP\nPATCH: NONE");
+        }
         uint64_t dt_tsc = read_tsc() - t0;
         elapsed_ms = (uint32_t)(dt_tsc / 2300000ULL);
 
@@ -400,7 +433,14 @@ SurgeonResult surgeon_handle_fault(Vmcb *vmcb, GuestRegs *regs, uint32_t vector,
     uint8_t patch_bytes[16];
     uint8_t patch_len = 0;
 
-    if (hv_strncmp(act, "PATCH_BYTES", 11) == 0) {
+    const bool wants_patch = hv_strncmp(act, "PATCH_BYTES", 11) == 0;
+    const SurgeonResult policy = patch_policy(vmcb, &h);
+    if (wants_patch && policy != SURGEON_RES_PATCHED) {
+        decision = policy;
+        hv_snprintf(act, sizeof(act), "%s",
+                    decision == SURGEON_RES_PASS_TO_LINUX ? "PASS_TO_LINUX" : "HALT_FOR_DUMP");
+        kprintf("[RING -1 AI SURGEON] SAFETY REJECT: patch not allowed in this context -> %s\n", act);
+    } else if (wants_patch) {
         hv_snprintf(act, sizeof(act), "PATCH_BYTES");
         const char *q = pat_s;
         while (*q && patch_len < 16) {

@@ -4,6 +4,8 @@
 #define MSR_EFER        0xC0000080U
 #define MSR_VM_CR       0xC0010114U
 #define MSR_VM_HSAVE_PA 0xC0010117U
+#define MSR_SVM_FIRST   MSR_VM_CR       // VM_CR, IGNNE, SMM_CTL, VM_HSAVE_PA, SVM_KEY
+#define MSR_SVM_LAST    0xC0010118U
 
 #define EFER_SCE  (1ULL << 0)
 #define EFER_LME  (1ULL << 8)
@@ -14,6 +16,7 @@
 // VMCB misc1 intercepts (offset 0x00C)
 #define INTERCEPT_CPUID     (1U << 18)
 #define INTERCEPT_HLT       (1U << 24)
+#define INTERCEPT_INVLPGA   (1U << 26)
 #define INTERCEPT_IOIO_PROT (1U << 27)
 #define INTERCEPT_MSR_PROT  (1U << 28)
 #define INTERCEPT_SHUTDOWN  (1U << 31)
@@ -21,6 +24,7 @@
 // VMCB misc2 intercepts (offset 0x010)
 #define INTERCEPT_VMRUN     (1U << 0)
 #define INTERCEPT_VMMCALL   (1U << 1)
+#define INTERCEPT_SVM_INSNS (0x1FU << 2)   // VMLOAD, VMSAVE, STGI, CLGI, SKINIT
 
 // VMEXIT codes
 #define VMEXIT_EXCP_BASE    0x040ULL
@@ -32,9 +36,12 @@
 #define VMEXIT_CPUID        0x072ULL
 #define VMEXIT_HLT          0x078ULL
 #define VMEXIT_MSR          0x07CULL
+#define VMEXIT_INVLPGA      0x07AULL
 #define VMEXIT_SHUTDOWN     0x07FULL
 #define VMEXIT_VMRUN        0x080ULL
 #define VMEXIT_VMMCALL      0x081ULL
+#define VMEXIT_VMLOAD       0x082ULL
+#define VMEXIT_SKINIT       0x086ULL
 #define VMEXIT_NPF          0x400ULL
 #define VMEXIT_INVALID      0xFFFFFFFFFFFFFFFFULL
 
@@ -219,6 +226,7 @@ typedef struct __attribute__((packed)) {
 bool          surgeon_llm_init(void);
 bool          surgeon_llm_is_ready(void);
 void          surgeon_set_hint(const R1ContextHint *hint);
+void          surgeon_bind_hint(uint64_t rip, uint64_t rsp);
 SurgeonResult surgeon_handle_fault(Vmcb *vmcb, GuestRegs *regs, uint32_t vector, uint64_t err, uint64_t cr2);
 uint32_t      surgeon_get_heal_count(void);
 void          surgeon_redraw_hud(void);

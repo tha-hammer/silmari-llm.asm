@@ -43,6 +43,7 @@ bool surgeon_llm_is_ready(void) { return true; }
 uint32_t surgeon_get_heal_count(void) { return 7; }
 void surgeon_redraw_hud(void) { g_redraw_calls++; }
 void surgeon_set_hint(const R1ContextHint *hint) { (void)hint; g_set_hint_calls++; }
+void surgeon_bind_hint(uint64_t rip, uint64_t rsp) { (void)rip; (void)rsp; }
 SurgeonResult surgeon_handle_fault(Vmcb *vmcb, GuestRegs *regs, uint32_t vector, uint64_t err, uint64_t cr2) {
     (void)vmcb; (void)regs; (void)vector; (void)err; (void)cr2;
     return SURGEON_RES_PASS_TO_LINUX;

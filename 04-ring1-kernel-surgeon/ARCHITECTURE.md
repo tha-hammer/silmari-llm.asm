@@ -59,7 +59,7 @@ Inside `surgeon.elf`:
    - Enables `MSR_EFER.SVME` (bit 12), programs `MSR_VM_HSAVE_PA` (`0xC0010117`) with 4KB-aligned host save area.
    - Configures 4KB-aligned `VMCB`:
      - `guest_asid = 1`, `np_enable = 1`, `n_cr3 = npt_pml4_pa`, `g_pat = 0x0007040600070406ULL`.
-     - Intercepts: `VMRUN` (mandatory), `VMMCALL`, `CPUID`, `MSR_PROT` (MSRPM intercepts ONLY `RDMSR/WRMSR` on `MSR_EFER` `0xC0000080`), `SHUTDOWN`, and exceptions `#UD` (vec 6), `#DF` (vec 8), `#PF` (vec 14).
+     - Intercepts: `VMRUN` (mandatory), `VMMCALL`, the other SVM instructions (`VMLOAD`, `VMSAVE`, `STGI`, `CLGI`, `SKINIT`, `INVLPGA`), `CPUID`, `MSR_PROT` (MSRPM intercepts ONLY `RDMSR/WRMSR` on `MSR_EFER` `0xC0000080` and the SVM MSRs `0xC0010114..0xC0010118`), `SHUTDOWN`, and exceptions `#UD` (vec 6), `#DF` (vec 8), `#PF` (vec 14).
      - Guest state initialized for Linux 64-bit entry: `RIP = 0x01000200` (`startup_64`), `RSI = 0x00600000` (`&boot_params`), `CR3 = guest_init_pml4`, `EFER = LME|LMA|NXE|SCE|SVME`.
    - Runs `CLGI -> VMSAVE host -> VMLOAD guest -> VMRUN -> VMSAVE guest -> VMLOAD host` loop.
 
@@ -91,11 +91,21 @@ Inside `surgeon.elf`:
   - `WRMSR`: store `val | EFER_SVME` into `vmcb.save.efer` (prevents guest from clearing `SVME` and triggering `VMEXIT_INVALID`).
 - **`#PF` (`0x4E`, Vector 14):**
   - If `CPL != 0` **or** `CR2 >= 0x1000` (normal userspace page fault, demand paging, COW, `copy_from_user`): fast re-inject via `VMCB.eventinj` (`vector=14, type=3, EV=1, V=1, err=exitinfo1`) and `vmcb.save.cr2 = exitinfo2`.
-  - If `CPL == 0` **and** `CR2 < 0x1000` (Ring 0 NULL-pointer dereference, e.g. `surgeon_crash.ko` or `sysrq-trigger`): **invoke Surgeon pipeline**.
+  - If `CPL == 0` **and** `CR2 < 0x1000` (Ring 0 NULL-pointer dereference, e.g. `surgeon_crash.ko`): **invoke Surgeon pipeline**, if a context hint covers the fault (see below).
 - **`#UD` (`0x46`, Vector 6):**
   - If `CPL != 0`: fast re-inject `#UD` to guest.
-  - If `CPL == 0`: check if faulting bytes are `0F 0B` (`ud2`) from our crash target / Ring 0 fault -> **invoke Surgeon pipeline** (if Linux `BUG()`/`WARN_ON` outside test or configured passthrough, can optionally re-inject; in Stage 1 Ring 0 `#UD` is healed cleanly when triggered via `surgeon_crash` or test).
-- **`VMMCALL` (`0x81`):** Diagnostic hypercall (`RAX = 0x53555247` `"SURG"` returns heal count & hypervisor status; `RAX = 0x53555248` forces HUD redraw).
+  - If `CPL == 0`: check if faulting bytes are `0F 0B` (`ud2`) from our crash target / Ring 0 fault -> **invoke Surgeon pipeline**, if a context hint covers the fault. Linux `BUG()`/`WARN_ON` without a hint go to Linux.
+- **`VMMCALL` (`0x81`):** Diagnostic hypercall (`RAX = 0x53555247` `"SURG"` returns heal count & hypervisor status; `RAX = 0x53555248` forces HUD redraw; `RAX = 0x53555249` sends a context hint at `RBX`).
+- **SVM instructions and SVM MSRs:** hidden from the guest. `VMRUN`, `VMLOAD`, `VMSAVE`, `STGI`, `CLGI`, `SKINIT` and `INVLPGA` inject `#UD`; MSRs `0xC0010114..0xC0010118` inject `#GP(0)`.
+
+### Patch Safety Rules (enforced in `hv/surgeon.c`, whatever the model answers)
+1. **A hint is required.** A kernel fault with no matching hint goes to Linux without asking the model, as on bare metal. This includes `sysrq-trigger` crashes and bugs in drivers that send no hint.
+2. **A hint covers one fault,** on the 16 KiB kernel stack that sent it and within 4 KiB of the hint `VMMCALL`. Faults on other stacks leave the hint in place. An `extable` hint may fault anywhere, but is never patched.
+3. **Hazard flags stop the patch.** If the model answers `PATCH_BYTES`, `lock_held`, `irq_ctx`, `side_effect`, `stack_ok != 1` or `obs_complete != 1` give `HALT_FOR_DUMP`; `extable`, `bug_warn` or `CPL != 0` give `PASS_TO_LINUX`. Interrupts off or a non-kernel `RSP` also give `HALT_FOR_DUMP`, even if the hint says all is well. An answer of `PASS_TO_LINUX` or `HALT_FOR_DUMP` is followed as given.
+4. **A patch may not touch memory,** openly or implicitly (`PUSH`, `POP`, `LEAVE`, `XLAT`, ...). Register forms, multi-byte `NOP` and `LEA` are allowed.
+5. **A prompt that does not fit the model window** gives `HALT_FOR_DUMP`.
+
+**Limits.** If hinted code does not fault, its hint stays pending and still covers a later, different fault on the same stack within 4 KiB of the `VMMCALL`. Hints come from the guest kernel, so the flags guard against a wrong model, not a lying guest. Other MSRs, I/O ports and device DMA are not intercepted: Ring `-1` is not a security boundary against a hostile guest kernel.
 
 ### Stage 2 Extension Point (`hv/surgeon.h`)
 ```c

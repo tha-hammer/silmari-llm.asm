@@ -78,6 +78,7 @@ void hv_handle_vmmcall(Vmcb *vmcb, GuestRegs *regs, uint64_t pf_reinjected) {
         R1ContextHint h;
         if (guest_read_gva(vmcb->save.cr3, regs->rbx, &h, sizeof(h))) {
             surgeon_set_hint(&h);
+            surgeon_bind_hint(vmcb->save.rip, vmcb->save.rsp);
             vmcb->save.rax = 0;
         } else {
             vmcb->save.rax = 1;
@@ -92,10 +93,11 @@ static void setup_guest_vmcb(Vmcb *v, const LinuxGuestInit *init, uint64_t npt_c
     hv_memset(g_msrpm, 0, sizeof(g_msrpm));
 
     msrpm_set_intercept(g_msrpm, MSR_EFER, true, true);
+    for (uint32_t m = MSR_SVM_FIRST; m <= MSR_SVM_LAST; m++) msrpm_set_intercept(g_msrpm, m, true, true);
 
     v->control.intercept_exceptions = (1U << 0) | (1U << 6) | (1U << 8) | (1U << 14);
-    v->control.intercept_misc1      = INTERCEPT_CPUID | INTERCEPT_MSR_PROT | INTERCEPT_SHUTDOWN;
-    v->control.intercept_misc2      = INTERCEPT_VMRUN | INTERCEPT_VMMCALL;
+    v->control.intercept_misc1      = INTERCEPT_CPUID | INTERCEPT_INVLPGA | INTERCEPT_MSR_PROT | INTERCEPT_SHUTDOWN;
+    v->control.intercept_misc2      = INTERCEPT_VMRUN | INTERCEPT_VMMCALL | INTERCEPT_SVM_INSNS;
     v->control.msrpm_base_pa        = (uint64_t)(uintptr_t)g_msrpm;
     v->control.guest_asid           = 1;
     v->control.tlb_control          = 3;
@@ -270,6 +272,11 @@ void hv_main(uint64_t magic, uint64_t mbi_addr) {
         if (code == VMEXIT_MSR) {
             msr_exits++;
             uint32_t msr = (uint32_t)regs.rcx;
+            if (msr >= MSR_SVM_FIRST && msr <= MSR_SVM_LAST) {
+                /* SVM is hidden from the guest; VM_HSAVE_PA would redirect host state */
+                inject_exception(&g_guest_vmcb, 13, true, 0);
+                continue;
+            }
             if (msr == MSR_EFER) {
                 if (info1 == 0) {
                     uint64_t v = g_guest_vmcb.save.efer & ~EFER_SVME;
@@ -295,6 +302,13 @@ void hv_main(uint64_t magic, uint64_t mbi_addr) {
 
         if (code == VMEXIT_VMMCALL) {
             hv_handle_vmmcall(&g_guest_vmcb, &regs, pf_reinjected);
+            continue;
+        }
+
+        if (code == VMEXIT_VMRUN || code == VMEXIT_INVLPGA ||
+            (code >= VMEXIT_VMLOAD && code <= VMEXIT_SKINIT)) {
+            /* SVM is hidden from the guest; VMSAVE would write to host physical memory */
+            inject_exception(&g_guest_vmcb, 6, false, 0);
             continue;
         }
 
