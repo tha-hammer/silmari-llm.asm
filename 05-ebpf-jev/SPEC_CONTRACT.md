@@ -5,11 +5,12 @@ All tests use inert fixtures (disposable dummy files, local loopback sinks) — 
 
 ## 1. Scope & Hooks (Linux 6.12 KVM testbed, `CONFIG_BPF_LSM=y`, `lsm=...,bpf`)
 Monitored processes live inside a dedicated launcher-managed cgroup.
-Four non-sleepable `lsm/*` hooks (zero `tail_call` dependencies, 100% `bpf_loop`-compatible):
+Five non-sleepable `lsm/*` hooks (zero `tail_call` dependencies, 100% `bpf_loop`-compatible):
 1. `lsm/task_alloc`: copies 32-byte `int8_t h[32]` + metadata from parent `BPF_MAP_TYPE_TASK_STORAGE` to child (with `model_gen` check and graceful `NULL` handling).
 2. `lsm/bprm_check_security`: extracts bounded event feature vector `x[32]` from executable identity (`bprm->file` inode/dev class + hashed byte 3-grams of `bprm->filename`, interpreter class, depth/uid flags) and updates `h[32]` in `task_storage`.
-3. `lsm/file_open`: extracts `x[32]` from resolved `(dev, ino)` against a registered protected-object map (`protected_objects_map`), open flags (`O_RDONLY`/`O_WRONLY`/`O_RDWR`), and file class. Registered config (40) and protected (85/127) objects advance recurrent state. Opens of unregistered inodes leave that state intact.
+3. `lsm/file_open`: extracts `x[32]` from resolved `(dev, ino)` against a registered protected-object map (`protected_objects_map`), open flags (`O_RDONLY`/`O_WRONLY`/`O_RDWR`), and file class. Registered config (40) and protected (85/127) objects advance recurrent state. Opens of unregistered inodes leave that state intact. A protected path is matched by inode and by directory entry, so a file that replaces it is covered.
 4. `lsm/socket_connect`: extracts `x[32]` from `sockaddr` (`sa_family`, port bucket, loopback/private/allowlisted CIDR vs external), runs the recurrent forward pass on `[x[32], h[32]]`, updates `h[32]`, evaluates the calibrated multi-head decision scores `y[4]`, emits a `BPF_RINGBUF` event (with exact `ktime_ns` delta, scores, action), and returns `-EPERM` if `(deterministic_floor_deny || (y[0] >= thresh_deny && y[3] <= max_uncertainty))`.
+5. `lsm/socket_sendmsg`: applies the `socket_connect` decision to datagrams with an explicit destination, and to sends on connected sockets once the task or group is marked.
 
 ## 2. Exact Fixed-Point Recurrent Micro-Jev Math (Bit-Exact Python <-> eBPF C)
 - Input per event: `int8_t in[64]`, where:

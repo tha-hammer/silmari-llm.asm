@@ -9,8 +9,9 @@
 MAP(models_map, BPF_MAP_TYPE_ARRAY, int, struct jev_model_weights, 2);
 MAP(scratch_map, BPF_MAP_TYPE_PERCPU_ARRAY, int, struct jev_scratch, 1);
 MAP(protected_objects_map, BPF_MAP_TYPE_HASH, struct object_key, __u8, 256);
+MAP(protected_names_map, BPF_MAP_TYPE_HASH, struct name_key, __u8, 256);
 MAP(binary_classes, BPF_MAP_TYPE_HASH, struct object_key, __u8, 256);
-MAP(monitored_cgroups_map, BPF_MAP_TYPE_HASH, __u64, __u8, 64);
+MAP(monitored_cgroups_map, BPF_MAP_TYPE_CGROUP_ARRAY, int, __u32, 1);
 MAP(cgroup_state_map, BPF_MAP_TYPE_HASH, __u64, struct jev_cgroup_state, 64);
 MAP(allowlist_dst_map, BPF_MAP_TYPE_HASH, struct dst_key, __u8, 256);
 MAP(tree_map, BPF_MAP_TYPE_ARRAY, int, struct jev_oblivious_gbdt, 1);
@@ -19,21 +20,45 @@ struct { __uint(type, BPF_MAP_TYPE_TASK_STORAGE); __uint(map_flags, BPF_F_NO_PRE
     __type(key,int); __type(value, struct jev_task_state); } task_state_map SEC(".maps");
 struct { __uint(type,BPF_MAP_TYPE_RINGBUF); __uint(max_entries,1<<22); } events_rb SEC(".maps");
 volatile __u32 active_slot, mode, readers, instrument_noop, stream_details, cgroup_taint_mode;
-__u64 dropped;
+__u64 dropped, monitored_id;
 
 static __always_inline bool monitored(void) {
-    __u64 cg = bpf_get_current_cgroup_id();
-    return bpf_map_lookup_elem(&monitored_cgroups_map, &cg) != 0;
+    // True at any depth below the registered group.
+    if (bpf_current_task_under_cgroup(&monitored_cgroups_map, 0) == 1) return true;
+    // A process that was monitored stays monitored after it is moved out. Its leader's state says so.
+    struct jev_task_state *st = bpf_task_storage_get(&task_state_map, bpf_get_current_task_btf()->group_leader, 0, 0);
+    return st && st->cgroup_monitored;
 }
 static __always_inline struct jev_task_state *state(struct task_struct *t) {
     return bpf_task_storage_get(&task_state_map,t,0,BPF_LOCAL_STORAGE_GET_F_CREATE);
+}
+// One process shares its memory, so its threads share both marks. The leader's state holds them.
+static __always_inline struct jev_task_state *process_state(bool opened) {
+    struct task_struct *t = bpf_get_current_task_btf();
+    struct jev_task_state *st = state(t);
+    __u64 id = bpf_get_current_pid_tgid();
+    if (!st) return 0;
+    st->cgroup_monitored = 1; // an exec makes this thread the leader
+    if ((__u32)id == id >> 32) return st;
+    struct jev_task_state *leader = state(t->group_leader);
+    if (!leader) return 0;
+    leader->cgroup_monitored = 1;
+    if (opened) {
+        leader->protected_open_count = st->protected_open_count;
+        leader->last_protected_ns = st->last_protected_ns;
+    } else if (!st->protected_open_count && leader->protected_open_count) {
+        st->protected_open_count = leader->protected_open_count;
+        st->last_protected_ns = leader->last_protected_ns;
+        st->inherited_taint = 127;
+    }
+    return st;
 }
 
 SEC("lsm/task_alloc")
 int BPF_PROG(jev_fork, struct task_struct *child, unsigned long flags, int ret) {
     __u64 start=bpf_ktime_get_ns();
     if (ret || !mode || !monitored()) return ret;
-    struct jev_task_state *parent = state(bpf_get_current_task_btf());
+    struct jev_task_state *parent = process_state(false);
     struct jev_task_state *next = state(child);
     if (!next || !parent) return -1;
     *next = *parent;
@@ -118,15 +143,25 @@ static __always_inline struct object_key object(struct file *f) {
     struct inode *ino=BPF_CORE_READ(f,f_inode);
     return (struct object_key){BPF_CORE_READ(ino,i_sb,s_dev),BPF_CORE_READ(ino,i_ino)};
 }
+// The inode covers hard links and renamed files; the name covers a file that replaced it.
+static __always_inline __u8 protected_class(struct file *f, struct object_key *k) {
+    struct dentry *d=BPF_CORE_READ(f,f_path.dentry), *dir=BPF_CORE_READ(d,d_parent);
+    struct name_key n={.dir={BPF_CORE_READ(dir,d_inode,i_sb,s_dev),BPF_CORE_READ(dir,d_inode,i_ino)}};
+    bpf_probe_read_kernel_str(n.name,sizeof(n.name),BPF_CORE_READ(d,d_name.name));
+    __u8 *by_inode=bpf_map_lookup_elem(&protected_objects_map,k);
+    __u8 *by_name=bpf_map_lookup_elem(&protected_names_map,&n);
+    __u8 a=by_inode ? *by_inode : 0, b=by_name ? *by_name : 0;
+    return a>b ? a : b;
+}
 static __always_inline __u16 sock_family(struct socket *sock) {
     struct sock *sk = BPF_CORE_READ(sock, sk);
     return sk ? BPF_CORE_READ(sk, __sk_common.skc_family) : 0;
 }
 static __always_inline bool is_tainted(void) {
-    struct jev_task_state *st = bpf_task_storage_get(&task_state_map, bpf_get_current_task_btf(), 0, 0);
+    struct jev_task_state *st = process_state(false);
     if (st && st->protected_open_count > 0) return true;
     if (cgroup_taint_mode) {
-        __u64 cg = bpf_get_current_cgroup_id();
+        __u64 cg = monitored_id;
         struct jev_cgroup_state *cgs = bpf_map_lookup_elem(&cgroup_state_map, &cg);
         if (cgs && cgs->protected_open_count > 0) return true;
     }
@@ -231,26 +266,26 @@ static __always_inline int score(__u64 start, __u8 type, __u8 emit_type, struct 
     __u32 m=mode;
     if (!m) {emit(start,emit_type,0,0,ALLOW,0,0);return 0;}
     int zero=0;
-    struct jev_task_state *st=state(bpf_get_current_task_btf());
+    struct jev_task_state *st=process_state(false);
     struct jev_scratch *s=bpf_map_lookup_elem(&scratch_map,&zero);
     if (!st || !s) return -1;
     __builtin_memset(s,0,sizeof(*s));
-    st->cgroup_monitored=1;
     s->in[0]=type;
     if (type!=127) {
         struct object_key k=object(f);
         if (type==64) {
-            __u8 *cl=bpf_map_lookup_elem(&protected_objects_map,&k);
+            __u8 cl=protected_class(f,&k);
             // The training vocabulary contains policy-registered file classes.
             // Other opens must not advance the recurrent clock.
             if (!cl) return 0;
             int flags=BPF_CORE_READ(f,f_flags)&3;
-            s->in[1]=*cl;
+            s->in[1]=cl;
             s->in[2]=flags==0 ? 40 : flags==1 ? 85 : 127;
             if (s->in[1]>=85) {
                 if (st->protected_open_count<0xffffffff) st->protected_open_count++;
                 st->last_protected_ns=start;
                 st->exec_count_since_protected=0;
+                if (!process_state(true)) return -1;
             }
             name=(void *)BPF_CORE_READ(f,f_path.dentry,d_name.name);
         } else {
@@ -265,7 +300,7 @@ static __always_inline int score(__u64 start, __u8 type, __u8 emit_type, struct 
     __u16 port=0;
     int dst=type==127 ? classify_dst(dst_in,s->in,&port) : 0;
     if (cgroup_taint_mode && dst && !st->protected_open_count) {
-        __u64 cg=bpf_get_current_cgroup_id();
+        __u64 cg=monitored_id;
         struct jev_cgroup_state *cgs=bpf_map_lookup_elem(&cgroup_state_map,&cg);
         if (cgs && cgs->protected_open_count) {
             st->protected_open_count=cgs->protected_open_count;
@@ -326,7 +361,7 @@ static __always_inline int score(__u64 start, __u8 type, __u8 emit_type, struct 
         __sync_fetch_and_sub(&readers,1);
     }
     if (cgroup_taint_mode && type==64 && s->in[1]>=85) {
-        __u64 cg=bpf_get_current_cgroup_id();
+        __u64 cg=monitored_id;
         struct jev_cgroup_state *cgs=bpf_map_lookup_elem(&cgroup_state_map,&cg);
         if (cgs) {
             if (cgs->protected_open_count<0xffffffff) cgs->protected_open_count++;

@@ -87,19 +87,87 @@ static int obj(int fd,const char *path,unsigned char cls) {
     struct object_key key={((__u64)major(st.st_dev)<<20)|minor(st.st_dev),st.st_ino};
     return bpf_map_update_elem(fd,&key,&cls,BPF_ANY);
 }
+// Every file and directory entry that a protected path has led to. The descriptor keeps the inode
+// number from being used again while its key is registered. WATCHED stays below the size of the maps.
+#define WATCHED 240
+static struct watch {int map, fd; struct name_key key; unsigned char cls; unsigned long seen;} watched[WATCHED];
+static size_t watched_count;
+static unsigned long pass=1;
+static void forget(struct watch *w) {
+    bpf_map_delete_elem(w->map,&w->key);
+    close(w->fd);
+    *w=watched[--watched_count];
+}
+// name==NULL registers the file at path by inode, otherwise the entry name in the directory at path.
+static int watch(int map,const char *path,const char *name,unsigned char cls) {
+    struct watch w={.map=map,.cls=cls,.seen=pass,.fd=open(path,O_PATH|O_CLOEXEC)}, *old=watched;
+    struct stat st;
+    if (w.fd<0) return errno;
+    fstat(w.fd,&st);
+    w.key.dir=(struct object_key){((__u64)major(st.st_dev)<<20)|minor(st.st_dev),st.st_ino};
+    if (name) snprintf(w.key.name,sizeof(w.key.name),"%.63s",name);
+    for (size_t i=0;i<watched_count;i++) {
+        struct watch *o=&watched[i];
+        if (o->map==map && !memcmp(&o->key,&w.key,sizeof(w.key))) {
+            close(w.fd);
+            o->seen=pass;
+            // Only ever raise a class: renaming the secret over the config path must not make it config.
+            if (cls<=o->cls) return 0;
+            o->cls=cls;
+            return bpf_map_update_elem(map,&o->key,&cls,BPF_ANY) ? errno : 0;
+        }
+        if (o->seen<old->seen) old=o;
+    }
+    // A pass needs at most 6 entries, so the one seen longest ago is never a current one.
+    if (watched_count==WATCHED) forget(old);
+    if (bpf_map_update_elem(map,&w.key,&cls,BPF_ANY)) {int e=errno;close(w.fd);return e;}
+    watched[watched_count++]=w;
+    return 0;
+}
+static int entry(int map,const char *path,unsigned char cls) {
+    char dir[PATH_MAX];
+    snprintf(dir,sizeof(dir),"%s",path);
+    char *slash=strrchr(dir,'/');
+    if (!slash) return watch(map,".",path,cls);
+    *slash='\0';
+    return watch(map,slash==dir ? "/" : dir,slash+1,cls);
+}
+static int protect(struct jev *s,const char *path,unsigned char cls) {
+    char target[PATH_MAX];
+    int names=bpf_map__fd(s->maps.protected_names_map);
+    if (!path) return 0;
+    int file=watch(bpf_map__fd(s->maps.protected_objects_map),path,NULL,cls);
+    int given=entry(names,path,cls);
+    int real=realpath(path,target) ? entry(names,target,cls) : errno;
+    return file ? file : given ? given : real;
+}
+// Called again from the event loop: a path can lead to a new file or directory later.
+static int protect_all(struct jev *s) {
+    pass++;
+    int a=protect(s,protected,85), b=protect(s,config_file,40);
+    for (size_t i=watched_count;i--;) {
+        struct stat st;
+        if (watched[i].seen<pass && !fstat(watched[i].fd,&st) && !st.st_nlink) forget(&watched[i]);
+    }
+    errno=a ? a : b;
+    return errno ? -1 : 0;
+}
 static int register_policy(struct jev *s) {
     if (mkdir(cg,0755) && errno!=EEXIST) return -1;
     struct stat st;
     if (stat(cg,&st)) return -1;
     __u64 id=st.st_ino;
     unsigned char yes=1;
+    int first=0, dir=open(cg,O_RDONLY|O_DIRECTORY);
+    if (dir<0) return -1;
+    s->bss->monitored_id=id;
     struct dst_key dst={.family=AF_INET,.port=approved_port,.addr={127,0,0,1}};
     struct jev_cgroup_state empty_cgs={};
-    if (bpf_map_update_elem(bpf_map__fd(s->maps.monitored_cgroups_map),&id,&yes,BPF_ANY) ||
+    if (bpf_map_update_elem(bpf_map__fd(s->maps.monitored_cgroups_map),&first,&dir,BPF_ANY) ||
         bpf_map_update_elem(bpf_map__fd(s->maps.cgroup_state_map),&id,&empty_cgs,BPF_ANY) ||
         (approved_port>0 && bpf_map_update_elem(bpf_map__fd(s->maps.allowlist_dst_map),&dst,&yes,BPF_ANY)) ||
-        (protected && obj(bpf_map__fd(s->maps.protected_objects_map),protected,85)) ||
-        (config_file && obj(bpf_map__fd(s->maps.protected_objects_map),config_file,40))) return -1;
+        protect_all(s)) return -1;
+    close(dir);
     for (size_t i=0;i<extra_dst_count;i++)
         if (bpf_map_update_elem(bpf_map__fd(s->maps.allowlist_dst_map),&extra_dsts[i],&yes,BPF_ANY)) return -1;
     struct {const char *name; unsigned char cls;} bins[]={
@@ -267,9 +335,11 @@ int main(int argc,char **argv) {
     if (!rb || jev__attach(s)) {unlink(control.sun_path);return 1;}
     if (!csv && !json_stream) puts("   PID  COMMAND           TYPE   EXF EVA BEN UNC      HOOK TIME   VERDICT");
     fprintf(stderr,"READY mode=%d cgroup_taint=%d\n",mode,cgroup_taint);
+    bool warned=false;
     while (!stopping) {
         int rc=ring_buffer__poll(rb,25);
         if (rc<0 && rc!=-EINTR) {err=1;break;}
+        if (protect_all(s) && errno!=ENOENT && !warned) {perror("protect");warned=true;}
         accept_reload(server,s);
     }
     jev__detach(s);ring_buffer__consume(rb);

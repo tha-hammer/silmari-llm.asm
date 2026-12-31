@@ -44,6 +44,8 @@ struct jev_oblivious_gbdt {
 };
 struct jev_tree_heads { __s16 leaves[32][16][3]; };
 struct object_key { __u64 dev, ino; };
+// A directory entry. Names of 63 bytes or more match on the first 63.
+struct name_key { struct object_key dir; char name[64]; };
 struct dst_key { __u16 family, port; __u8 addr[16]; };
 struct jev_scratch {
     __s8 in[64], hidden[64];

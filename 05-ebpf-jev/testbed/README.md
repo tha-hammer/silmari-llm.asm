@@ -4,6 +4,28 @@ From the project root (`05-ebpf-jev/`), run `testbed/run_vm.sh verify`. QEMU use
 
 The project sources compile inside the Debian trixie guest. The kernel BTF header comes from the booted guest. Make builds the BPF object, libbpf skeleton, warden, and C parity checker. Full verification uses the trained packs and parity vectors under ml/out. Run `bash testbed/build.sh` to build the disposable root image with Docker, signed Debian packages and initramfs-tools. Building requires sudo for preserving ownership during export and ext4 image creation.
 
+## Escape test: run by hand before each release
+
+`testbed/verify_escape.sh` checks that a monitored process cannot leave the guard: child groups, threads, io_uring, and files that replace the protected file. It boots its own small guest and does not need the root image. **CI does not run it**, because it needs `/dev/kvm` and a 6.12 kernel with BPF LSM. Run it before every release and after any change to `bpf/` or `src/warden.c`. It takes about 30 seconds and returns nonzero if a check fails or if anything it needs is missing.
+
+It uses the running kernel by default. Set `JEV_KERNEL`, `JEV_BTF` and `JEV_MODULES` to use another one. `make check` builds the BPF object and warden and runs the parity check. It loads nothing, and needs no root and no KVM, so it can run in CI.
+
+## Limits of the guard
+
+While `warden` runs it holds descriptors on the protected files and their directories, so **their filesystem cannot be unmounted** until `warden` stops.
+
+These ways around the guard remain:
+
+- Without `--cgroup-taint`, the mark does not reach another process that shares memory with the reader (`clone(CLONE_VM)`), gets the data over a pipe, or gets the open descriptor over a Unix socket. With `--cgroup-taint` it does, for processes in the monitored group and its child groups.
+- A descriptor opened before the process joined the group leaves no mark. The launcher must close inherited descriptors.
+- A process that is moved into the group and out again by someone else, before it opens, executes or forks anything, is not monitored afterwards.
+- When a symlink or directory on the protected path is switched, or a new hard link to a replaced file is made, up to about 25 ms pass before `warden` registers it. A file put directly in place of the protected one is covered at once.
+- An old copy of a replaced file stays protected while it has another name, but only the last 240 or so files and directory entries are kept. A deleted old file that another process still holds open can be reopened through `/proc` without a mark.
+- If the monitored group is deleted and made again, the new one is not monitored until `warden` is restarted.
+- Root in the group can stop `warden`, and the hooks detach when it exits.
+- Sockets other than IPv4 and IPv6 are not checked.
+- Btrfs subvolumes and overlayfs are untested. They may report device numbers that never match a registered file.
+
 ## Interactive split-screen demo
 
 From the project root, run `testbed/start_demo_vm.sh`. The left tmux pane is the monitored guest shell. The right pane is a second guest serial terminal running the curses HUD. A private tmux socket in `runs/` links the two consoles. QEMU has no network device. Both UDP endpoints bind guest loopback. Each approved packet is counted at the receiver and echoed.

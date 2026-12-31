@@ -80,6 +80,7 @@ On the matched application holdout (`1,536` workflows after 10-second CPU alignm
 - **`lsm/socket_sendmsg`:** unconnected UDP `sendto()` / `sendmsg()` with an explicit destination now goes through the same recurrent pass and `-EPERM` decision as `connect()`.
 - **`--cgroup-taint`:** warden mirrors protected-file reads into a per-cgroup recurrent state, so taint follows sibling processes, pipes/FIFOs, and `setsid` children that never inherited the reader's task storage.
 - **Hardened `read_sockaddr()`:** `AF_UNSPEC` (`sa_family == 0`) destinations resolve through the socket's `skc_family`; RFC 2133 24-byte `sockaddr_in6` is accepted and `::ffff:a.b.c.d` is normalized to IPv4; unparseable IP destinations fail closed once the task or cgroup is tainted.
+- **No way out of the group:** child groups, threads, io_uring and files that replace the protected file are covered. While `warden` runs, the protected file's filesystem cannot be unmounted. Remaining ways around the guard are listed in [`testbed/README.md`](testbed/README.md#limits-of-the-guard).
 - **Repeatable `--allow-dst addr:port`:** explicit IPv4/IPv6 destination allowlist in addition to `--allow-port`.
 - **`/work` isolation:** the unprivileged guest shell runs under `unshare -m`, lazily unmounts the 9p project share (`umount -l /work`) and mounts a `ro,mode=0700` tmpfs over it, so agents cannot read or patch the warden, model, or harness.
 
@@ -162,6 +163,7 @@ testbed/stop_pi_swarm.sh && testbed/stop_swarm_models.sh
     ├── stop_demo_vm.sh       # Clean teardown of demo KVM and tmux session
     ├── verify_demo.py        # Automated 7-check KVM acceptance suite
     ├── verify_hardening.py   # 12-check hook hardening regression suite
+    ├── verify_escape.sh      # Escape test in its own small guest; run by hand before each release
     ├── test_af_unspec.c      # AF_UNSPEC / short sockaddr_in6 / fail-closed C probe
     ├── start_pi_swarm.sh     # 4-GPU pi.dev swarm arena (stop_pi_swarm.sh)
     ├── start_pi_egress.sh    # Offline unshare -Urn egress arena (stop_pi_egress.sh, verify_egress_preflight.py)
