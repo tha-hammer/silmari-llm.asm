@@ -48,6 +48,22 @@ jobs:
             python3 "$phase/test_prefill.py" "$phase/$out" "$phase/$out/prefill"
           done
 
+  safety-gates:
+    name: Kernel Surgeon patch rules and eBPF-Jev build
+    runs-on: ubuntu-latest
+    container: debian:stable
+    timeout-minutes: 10
+    steps:
+      - name: Install toolchain
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git nasm binutils gcc libc6-dev make clang llvm libbpf-dev libelf-dev zlib1g-dev libjson-c-dev bpftool python3 python3-numpy
+      - uses: actions/checkout@v7
+      - name: Build the hypervisor and test its patch rules
+        run: make -C 04-ring1-kernel-surgeon hv test-npt test-patch-validator test-surgeon-gate
+      - name: Build the eBPF program and warden, and compare the model with its reference
+        run: make -C 05-ebpf-jev check
+
   arm64-kernels:
     name: ARMv8-A math and Q8_0 (Cortex-A72, QEMU)
     runs-on: ubuntu-latest
@@ -150,6 +166,10 @@ jobs:
         run: |
           make -C 00-engine TARGET=nvidia-gm107 TARGET_BIN=bin/nvidia-gm107 verify-static verify-sass
           make -C 00-engine/kernels/sm50/dense all
+      - name: Malformed .asmbin and PLE files against the GPU engine loaders (no GPU)
+        run: |
+          make -C 00-engine/kernels/sm86/dense test-asmbin-loader
+          make -C 00-engine/kernels/sm86/qwen35-moe test-gguf-ple
       - name: Test SASS codec and instruction hazards
         run: python3 -B -m unittest discover -s 00-engine/tools/sass-toolchain
       - name: Test functional SASS emulator against in-tree dense kernels
