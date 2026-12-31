@@ -21,8 +21,9 @@ The Intel NIC serves plaintext HTTP on TCP port `8080`. Use an isolated, trusted
 | `GET /`, `GET /index.html` | Built-in chat client. Enter the token only on this page. It stays in the open page's memory. |
 | `GET /health`, `OPTIONS` | Public liveness JSON or an empty options response. |
 | `GET /v1/models`, `POST /v1/chat/completions` | Require `Authorization: Bearer <token>`. `POST /v1/chat/completions` also requires `Content-Type: application/json`. Cross-origin CORS headers are omitted by default (`NASMFLAGS=-DCORS_ALLOW_ANY` enables wildcard CORS opt-in while keeping bearer auth required). An authenticated chat request consumes inference time and resets the shared conversation cache. |
+| `GET /screenshot` | Requires the same header. Returns the current screen, chat included, as a BMP image. |
 | `GET /apps/<name>`, `GET /preview` | Require the same header. Writable HTML is served with a sandbox and a policy that blocks scripts, network resources, and form submission. |
 
 Remote inference starts with tools disabled. At the local console, `/httptools on` allows remote requests to use the current `/tools` setting. Requests with a custom system message always run with tools disabled. Use `/httptools off` to withdraw permission. `/reset` also clears the remote permission. Enabling it grants every token holder access to the same model-driven tools, including changes to RAM applications and the editable web preview.
 
-These controls apply to the bare-metal listener. The separate Linux executables and other phases have their own runtime boundaries.
+These controls apply to the bare-metal listener. The Linux server in `00-engine/runtime/http-server` listens on `127.0.0.1` by default and refuses a `--host` outside `127.0.0.0/8` unless `--token-file` supplies a bearer token of at least 32 characters. With a token, every route except `GET /health` requires it. Without one, any local user, and any web page open in a browser on that machine, can send it requests; use `--token-file` on loopback as well when that matters. It serves plaintext HTTP. The other Linux executables and other phases have their own runtime boundaries.

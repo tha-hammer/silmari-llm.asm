@@ -4,6 +4,10 @@ h_length: db 'content-length',0
 h_transfer: db 'transfer-encoding',0
 h_expect: db 'expect',0
 h_connection: db 'connection',0
+%ifndef Q4_HTTP
+h_authorization: db 'authorization',0
+v_bearer: db 'bearer',0
+%endif
 v_close: db 'close',0
 v_chunked: db 'chunked',0
 v_continue: db '100-continue',0
@@ -105,6 +109,10 @@ read_request:
     add rcx, 4
     mov [rbx+Client.header], rcx
     call parse_headers
+%ifndef Q4_HTTP
+    cmp eax, 401
+    je unauthorized
+%endif
     test eax, eax
     jnz http_error
 .body:
@@ -244,7 +252,7 @@ parse_headers:
     mov dword [rbx+Client.chunk_state], 0
     mov dword [rbx+Client.expect], 0
     mov dword [rbx+Client.keep], 1
-    xor r15d, r15d                    ; seen Host, Length, Transfer
+    xor r15d, r15d                    ; seen Host, Length, Transfer, Authorization; authorized
 .header:
     cmp word [r12], 0x0a0d
     je .done
@@ -303,7 +311,40 @@ parse_headers:
     header_is h_transfer,.chunked
     header_is h_expect,.expect
     header_is h_connection,.connection
+%ifndef Q4_HTTP
+    header_is h_authorization,.authorization
+%endif
     jmp .header
+%ifndef Q4_HTTP
+.authorization:
+    cmp qword [token_len], 0
+    je .header                        ; no token configured: ignored
+    bts r15d, 3
+    jc .bad
+    mov rcx, [token_len]
+    lea rax, [rcx+7]                  ; "Bearer " and the token, nothing else
+    cmp r9, rax
+    jne .header
+    cmp byte [r8+6], ' '
+    jne .header
+    mov rsi, r8
+    mov ecx, 6
+    mov edi, v_bearer
+    call equal_header
+    jne .header
+    mov rcx, [token_len]
+    xor edx, edx
+.token_byte:                          ; no early exit on a wrong byte
+    mov al, [r8+rcx+6]
+    xor al, [token+rcx-1]
+    or dl, al
+    dec rcx
+    jnz .token_byte
+    test dl, dl
+    jnz .header
+    or r15d, 16
+    jmp .header
+%endif
 .connection:
     lea r10, [r8+r9]
 .conn_token:
@@ -383,6 +424,15 @@ parse_headers:
 .done:
     test r15d, 1
     jz .bad
+%ifndef Q4_HTTP
+    cmp qword [token_len], 0
+    je .authorized
+    cmp qword [rbx+Client.route], 1   ; /health stays public
+    je .authorized
+    test r15d, 16
+    jz .unauthorized
+.authorized:
+%endif
     cmp qword [rbx+Client.route], 4
     jb .ok
     test r15d, 6
@@ -396,6 +446,11 @@ parse_headers:
 .method_error:
     mov eax, 405
     ret
+%ifndef Q4_HTTP
+.unauthorized:
+    mov eax, 401
+    ret
+%endif
 .large:
     mov eax, 413
     ret

@@ -8,6 +8,8 @@ default rel
 %define HEADER_MAX 8192
 %define INPUT_MAX (BODY_MAX+2*HEADER_MAX+4) ; room for terminal chunk/trailers
 %define MAX_GEN 2048
+%define TOKEN_MIN 32
+%define TOKEN_MAX 256
 %define EPOLLIN 1
 %define EPOLLOUT 4
 %define EPOLLERR 8
@@ -79,13 +81,20 @@ q4_option: db '--slot-http',0
 q4_no_think: db '--no-think',0
 usage: db 'Usage: q4-server --engine PATH --model ID [--q4-slots 2|4|8|16] [--q4-flow-control] [--q4-max-overtakes 1..47] [--engine-arg ARG]... [--port 0..65535]',10
 %else
-usage: db 'Usage: asm-llm-server (--mock | --engine PATH) [--model ID] [--template chatml|llama3|qwen3] [--host IPv4] [--port 0..65535]',10
+usage: db 'Usage: asm-llm-server (--mock | --engine PATH) [--model ID] [--template chatml|llama3|qwen3] [--host IPv4] [--port 0..65535] [--token-file PATH]',10
 %endif
 usage_len equ $-usage
 queue_help: db '  --queue-timeout-ms 1..60000 (default: off)',10
 queue_help_len equ $-queue_help
 fail_text: db 'asm-llm-server: socket or engine failure',10
 fail_len equ $-fail_text
+%ifndef Q4_HTTP
+opt_token: db '--token-file',0
+token_text: db 'asm-llm-server: --token-file must hold one line of 32 to 256 printable ASCII characters',10
+token_text_len equ $-token_text
+public_text: db 'asm-llm-server: --host outside 127.0.0.0/8 requires --token-file',10
+public_text_len equ $-public_text
+%endif
 default_model: db 'mock',0
 opt_mock: db '--mock',0
 opt_engine: db '--engine',0
@@ -104,6 +113,14 @@ busy_response:
     db 'Content-Type: application/json',13,10,'Content-Length: 68',13,10,13,10
     db '{"error":{"message":"Server busy","type":"server_error","code":503}}'
 busy_len equ $-busy_response
+%ifndef Q4_HTTP
+unauthorized_response:
+    db 'HTTP/1.1 401 Unauthorized',13,10
+    db 'WWW-Authenticate: Bearer',13,10,'Connection: close',13,10
+    db 'Content-Type: application/json',13,10,'Content-Length: 87',13,10,13,10
+    db '{"error":{"message":"Bearer token required","type":"invalid_request_error","code":401}}'
+unauthorized_len equ $-unauthorized_response
+%endif
 one: dd 1
 ignore_signal: dq 1,0,0,0
 
@@ -142,6 +159,12 @@ cache_hits: resq 1
 generated: resq 1
 aborted: resq 1
 ready_line: resb 64
+%ifndef Q4_HTTP
+alignb 8
+token_path: resq 1
+token_len: resq 1                      ; 0 = no authentication (loopback only)
+token: resb TOKEN_MAX+3                ; CRLF and one byte to detect a longer file
+%endif
 
 section .text
 global _start
@@ -176,6 +199,9 @@ _start:
     option opt_model,.model
     option opt_template,.template
     option opt_host,.host
+%ifndef Q4_HTTP
+    option opt_token,.token
+%endif
     option opt_port,.port
     option opt_queue_timeout,.queue_timeout
     jmp bad_cli
@@ -278,6 +304,11 @@ _start:
     call ipv4
     jc bad_cli
     jmp .pair
+%ifndef Q4_HTTP
+.token:
+    mov [token_path], rbp
+    jmp .pair
+%endif
 .queue_timeout:
     mov rdi, rbp
     call strlen
@@ -319,6 +350,16 @@ _start:
     setne al
     xor al, [is_mock]
     jz bad_cli
+%ifndef Q4_HTTP
+    cmp qword [token_path], 0
+    je .no_token
+    call read_token
+    jmp .bind_allowed
+.no_token:
+    cmp byte [address+4], 127
+    jne bad_public
+.bind_allowed:
+%endif
     ; Suppress SIGPIPE on the child pipe. TCP sends also use MSG_NOSIGNAL.
     mov eax, 13
     mov edi, 13
@@ -459,6 +500,16 @@ bad_cli:
     mov esi, usage
     mov edx, usage_len+queue_help_len
     jmp die
+%ifndef Q4_HTTP
+bad_token:
+    mov esi, token_text
+    mov edx, token_text_len
+    jmp die
+bad_public:
+    mov esi, public_text
+    mov edx, public_text_len
+    jmp die
+%endif
 fatal:
     mov esi, fail_text
     mov edx, fail_len
@@ -474,6 +525,62 @@ exit:
     mov eax, 231
     syscall
     ud2
+
+%ifndef Q4_HTTP
+; Read [token_path] into token and set token_len. The file, unlike an argument or
+; the environment, is visible neither in ps nor to the engine child.
+read_token:
+    mov eax, 2
+    mov rdi, [token_path]
+    mov esi, 0x80000                  ; O_RDONLY | O_CLOEXEC
+    syscall
+    test eax, eax
+    js bad_token
+    mov r12d, eax
+    xor ebx, ebx
+.read:
+    xor eax, eax
+    mov edi, r12d
+    lea rsi, [token+rbx]
+    mov edx, TOKEN_MAX+3
+    sub edx, ebx
+    jz bad_token
+    syscall
+    cmp rax, EINTR
+    je .read
+    test rax, rax
+    js bad_token
+    jz .eof
+    add rbx, rax
+    jmp .read
+.eof:
+    mov eax, 3
+    mov edi, r12d
+    syscall
+    test ebx, ebx
+    jz bad_token
+    cmp byte [token+rbx-1], 10
+    jne .length
+    dec ebx
+    jz bad_token
+    cmp byte [token+rbx-1], 13
+    jne .length
+    dec ebx
+.length:
+    cmp ebx, TOKEN_MIN
+    jb bad_token
+    cmp ebx, TOKEN_MAX
+    ja bad_token
+    mov ecx, ebx
+.printable:
+    mov al, [token+rcx-1]
+    sub al, 33
+    cmp al, 126-33
+    ja bad_token
+    loop .printable
+    mov [token_len], rbx
+    ret
+%endif
 
 ; helpers. streq returns ZF on equality. unsigned parses a bounded u31.
 streq:
@@ -687,6 +794,15 @@ queue_wait:
     cmp eax, r10d
     cmovb r10d, eax
     ret
+
+%ifndef Q4_HTTP
+; The body may still be arriving, so drain it as for an overload rejection.
+unauthorized:
+    mov esi, unauthorized_response
+    mov edi, unauthorized_response+unauthorized_len
+    mov eax, SEND_BUSY
+    jmp queue_bytes
+%endif
 
 timeout_client:
     inc qword [queue_timeouts]

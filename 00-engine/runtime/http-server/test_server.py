@@ -5,6 +5,7 @@ from contextlib import ExitStack, contextmanager
 from http.client import HTTPConnection
 import json
 import os
+import random
 from pathlib import Path
 import re
 import select
@@ -407,6 +408,106 @@ def check_queue_timeout():
             assert s.metrics()["client_aborts_total"] == 0
 
 
+def check_bind_policy():
+    """Without a token the server listens on 127.0.0.0/8 and nowhere else."""
+    rng = random.Random(1)
+    hosts = ["0.0.0.0", "1.0.0.127", "126.255.255.255", "128.0.0.1", "10.0.0.1", "255.255.255.255"]
+    hosts += [f"{rng.choice([n for n in range(256) if n != 127])}.{rng.randrange(256)}."
+              f"{rng.randrange(256)}.{rng.randrange(256)}" for _ in range(60)]
+    for host in hosts:
+        try:
+            proc = subprocess.run([BINARY, "--mock", "--port", "0", "--host", host],
+                                  capture_output=True, timeout=3)
+        except subprocess.TimeoutExpired:
+            raise AssertionError(f"listened on {host} without a token") from None
+        assert proc.returncode == 1 and b"requires --token-file" in proc.stderr, (host, proc)
+    for host in ("127.0.0.1", "127.0.0.2", "127.255.255.254"):
+        with server("--mock", "--host", host):
+            pass
+
+
+def check_token():
+    token = "0123456789abcdefABCDEF-._~+/=:!~"
+    assert len(token) == 32
+    rng = random.Random(2)
+    with tempfile.TemporaryDirectory(dir=HERE / "build") as temp:
+        path = Path(temp) / "token"
+        for bad in (b"", b"\n", b"\r\n", b"x" * 31, b"x" * 31 + b"\n", b"x" * 257, b"x" * 5000,
+                    b"x" * 32 + b"\n\n", b"x" * 32 + b" ", b"x" * 16 + b"\n" + b"x" * 16,
+                    b"x" * 32 + b"\0", b"\x7f" * 32, b"\xff" * 32, None):
+            path.unlink(missing_ok=True)
+            if bad is not None:
+                path.write_bytes(bad)
+            proc = subprocess.run([BINARY, "--mock", "--port", "0", "--token-file", path],
+                                  capture_output=True, timeout=3)
+            assert proc.returncode == 1 and b"--token-file must hold" in proc.stderr, (bad, proc)
+        for ending, value in ((b"", "y" * 256), (b"\n", "y" * 256), (b"\r\n", token)):
+            path.write_bytes(value.encode() + ending)
+            with server("--mock", "--token-file", str(path)) as s:
+                good = f"GET /v1/models HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {value}\r\n\r\n"
+                assert s.raw(good.encode()).startswith(b"HTTP/1.1 200")
+
+        with server("--mock", "--host", "0.0.0.0", "--token-file", str(path)) as s:
+            process = Path(f"/proc/{s.pid}")
+            child = (process / f"task/{s.pid}/children").read_text().strip()
+            for proc in (process, Path("/proc") / child):
+                assert token.encode() not in (proc / "cmdline").read_bytes() + (proc / "environ").read_bytes()
+                assert str(path) not in [os.readlink(fd) for fd in (proc / "fd").iterdir()]
+
+            body = b'{"prompt":"secret","messages":[{"role":"user","content":"hi"}]}'
+
+            def send(route, *headers, data=body):
+                post = route.startswith("/v1/") and route != "/v1/models"
+                lines = [f"{'POST' if post else 'GET'} {route} HTTP/1.1".encode(), b"Host: x", *headers]
+                if post:
+                    lines.append(b"Content-Length: " + str(len(data)).encode())
+                return s.raw(b"\r\n".join(lines) + b"\r\n\r\n" + (data if post else b""))
+
+            def rejected(response):
+                head, payload = response.split(b"\r\n\r\n", 1)
+                lines = head.split(b"\r\n")
+                assert lines[0] == b"HTTP/1.1 401 Unauthorized", response
+                assert b"WWW-Authenticate: Bearer" in lines and b"Connection: close" in lines
+                assert f"Content-Length: {len(payload)}".encode() in lines
+                assert json.loads(payload)["error"]["code"] == 401
+
+            auth = b"Authorization: Bearer " + token.encode()
+            assert send("/health").startswith(b"HTTP/1.1 200")
+            wrong = [token[:-1], token + "x", token[1:], token.swapcase(), "", token + " x", '"' + token + '"']
+            for i in range(len(token)):       # every position must count
+                other = rng.choice([chr(c) for c in range(33, 127) if chr(c) != token[i]])
+                wrong.append(token[:i] + other + token[i + 1:])
+            for route in ("/v1/models", "/metrics", TEXT, CHAT):
+                rejected(send(route))
+                assert send(route, auth).startswith(b"HTTP/1.1 200"), route
+                assert send(route, b"aUTHORIZATION: \tbEARER " + token.encode() + b" ").startswith(b"HTTP/1.1 200")
+                assert send(route, auth, auth).startswith(b"HTTP/1.1 400")
+                assert send(route, b"Authorization: Bearer nope", auth).startswith(b"HTTP/1.1 400")
+                for value in ("Basic " + token, token, "Bearer" + token, "Bearer  " + token):
+                    rejected(send(route, b"Authorization: " + value.encode()))
+            for value in wrong:
+                rejected(send("/v1/models", b"Authorization: Bearer " + value.encode()))
+            # Each request on a connection is judged alone; the second one here has no token.
+            pair = (b"GET /v1/models HTTP/1.1\r\nHost: x\r\n" + auth + b"\r\n\r\n"
+                    b"GET /v1/models HTTP/1.1\r\nHost: x\r\n\r\n")
+            response = s.raw(pair)
+            assert response.startswith(b"HTTP/1.1 200") and response.count(b"HTTP/1.1 401") == 1
+            # A trailer is not a header, 100-continue is not an invitation, and a
+            # large unauthorized upload still reads its answer.
+            rejected(s.raw(b"POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+                           b"0\r\n" + auth + b"\r\n\r\n"))
+            rejected(send(TEXT, b"Expect: 100-continue"))
+            for _ in range(20):
+                rejected(send(TEXT, data=b"x" * 60000))
+            done = s.raw(b"GET /metrics HTTP/1.1\r\nHost: x\r\n" + auth + b"\r\n\r\n")
+            assert b"client_aborts_total 0" in done
+    with server("--mock") as s:               # no token: clients that always send one still work
+        for headers in (auth, auth + b"\r\n" + auth):
+            assert s.raw(b"GET /v1/models HTTP/1.1\r\nHost: x\r\n" + headers + b"\r\n\r\n"
+                         ).startswith(b"HTTP/1.1 200")
+    print("Token: bind policy, file rules, every route and token position passed")
+
+
 def external_cases(control):
     env = {**os.environ, "ASM_TEST_CONTROL": str(control)}
     with server("--engine", str(HERE / "test_adapter.py"), "--model", "external", env=env) as s:
@@ -461,6 +562,8 @@ def external_cases(control):
 
 if __name__ == "__main__":
     check_elf()
+    check_bind_policy()
+    check_token()
     with server("--mock") as app:
         check_protocol(app)
         check_chat(app, "chatml")

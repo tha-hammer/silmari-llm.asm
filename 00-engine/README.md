@@ -139,7 +139,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 │       └── quant-lab/          # Q2_K/Q3_K/Q5_K/IQ4_NL/IQ4_XS microkernels & roofline lab
 ├── runtime/                    # Vendor-agnostic host runtime (pure NASM, 0 libc)
 │   ├── cli/                    # Unified `llm-asm` CLI (`bin/llm-asm`, ~54 KB)
-│   ├── http-server/            # Zero-libc epoll OpenAI HTTP/1.1 + SSE server (`bin/asm-llm-server`, ~49 KB)
+│   ├── http-server/            # Zero-libc epoll OpenAI HTTP/1.1 + SSE server (`bin/asm-llm-server`, ~55 KB)
 │   ├── ops/                    # Op runtime: graph programs (Qwen3, Qwen2.5, Qwen3.5), kernel-pack rows, QMD encoder (`bin/asm-llm-ops`)
 │   └── scheduler/              # Paged KV-cache, Radix Prefix-Cache, Continuous Batching, Speculative Decoding
 ├── tools/

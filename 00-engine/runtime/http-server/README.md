@@ -22,6 +22,15 @@ The mock echoes its input, one UTF-8 **byte** per token. On the chat route this 
 
 The default bind address is `127.0.0.1:8080`. Use `--port 0` for a kernel-selected port, printed on stderr. SIGINT and SIGTERM close the engine pipes and reap the child. A child still running after one second is killed and reaped.
 
+A `--host` outside `127.0.0.0/8` requires `--token-file PATH`. The file holds one line of 32 to 256 printable ASCII characters. With a token, every route except `/health` requires `Authorization: Bearer <token>`. The token is read once at startup. Traffic is plaintext HTTP, so use a trusted network or a tunnel.
+
+```sh
+(umask 077; openssl rand -hex 32 > token)
+./build/asm-llm-server --mock --host 0.0.0.0 --token-file token
+```
+
+Without a token, a web page open in a browser on the same machine can send requests to the server. Use `--token-file` on loopback too if that matters.
+
 ## HTTP surface
 
 | Request | Result |
